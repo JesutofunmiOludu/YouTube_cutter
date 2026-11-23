@@ -42,34 +42,70 @@ def _get_client() -> genai.Client | None:
 # CHAT
 # ═══════════════════════════════════════════════════════════
 
-def generate_chat_reply(user_content: str, session: 'ChatSession') -> str:
+def generate_chat_reply(user_content: str, session: 'ChatSession', focus_video_id: str | None = None) -> str:
     """
     Generate an AI reply to the user's message using the video transcript(s)
     attached to this chat session as context.
+    If focus_video_id is provided, isolates context to that specific video.
+    If focus_video_id is None and session has multiple videos, prompts for
+    structured comparative analysis with per-video attribution and timestamps.
     """
     client = _get_client()
     if client is None:
         return _stub_chat_reply(user_content)
 
-    # Build context from all videos attached to this session
-    context_blocks = _build_video_context(session)
-    history        = _build_chat_history(session, exclude_last=True)
+    # Build context from video(s)
+    context_blocks, is_single_video_focus, target_title = _build_video_context(session, focus_video_id=focus_video_id)
+    history = _build_chat_history(session, exclude_last=True)
 
-    system_prompt = textwrap.dedent(f"""
-        You are an expert video content assistant called "ClipMide".
-        You help users understand, analyse, and explore YouTube video content.
+    if is_single_video_focus and target_title:
+        system_prompt = textwrap.dedent(f"""
+            You are an expert video content assistant called "ClipMide".
+            You are currently helping the user analyze specifically: "{target_title}".
 
-        You have access to the following video transcript(s):
+            You have access to the transcript:
 
-        {context_blocks}
+            {context_blocks}
 
-        Guidelines:
-        - Answer ONLY based on the provided transcripts when possible.
-        - If the answer isn't in the transcript, say so clearly and offer general knowledge.
-        - Use timestamps (e.g. [0:45]) when referencing specific parts of the video.
-        - Keep answers concise but informative.
-        - Use markdown formatting for clarity (bold, bullets, code blocks as appropriate).
-    """).strip()
+            Guidelines:
+            - Answer ONLY based on the provided video transcript when possible.
+            - If the answer isn't in the transcript, say so clearly and offer general knowledge.
+            - Use timestamps (e.g. [MM:SS]) when referencing specific parts of this video.
+            - Keep answers concise, direct, and well-structured with Markdown.
+        """).strip()
+    elif session.session_videos.count() > 1:
+        system_prompt = textwrap.dedent(f"""
+            You are an expert video content assistant called "ClipMide" specialized in comparative analysis across multiple YouTube videos.
+
+            You have access to the following video transcripts:
+
+            {context_blocks}
+
+            Comparative Guidelines:
+            - The user is analyzing or comparing multiple videos simultaneously.
+            - When answering questions or comparing concepts across videos:
+              1. Attribute specific points, perspectives, and quotes to the exact video using headers: '### 🎬 [Video Title]'.
+              2. Always include timestamps in the format: '[Video Title @ MM:SS]'.
+              3. Conclude with '### ⚖️ Comparison & Synthesis' highlighting key contrasts, agreements, and complementary takeaways.
+            - If a concept is only mentioned in one video, explicitly state that Video A covers it while Video B does not.
+            - Keep answers informative, balanced, and cleanly formatted in Markdown.
+        """).strip()
+    else:
+        system_prompt = textwrap.dedent(f"""
+            You are an expert video content assistant called "ClipMide".
+            You help users understand, analyse, and explore YouTube video content.
+
+            You have access to the following video transcript(s):
+
+            {context_blocks}
+
+            Guidelines:
+            - Answer ONLY based on the provided transcripts when possible.
+            - If the answer isn't in the transcript, say so clearly and offer general knowledge.
+            - Use timestamps (e.g. [0:45]) when referencing specific parts of the video.
+            - Keep answers concise but informative.
+            - Use markdown formatting for clarity (bold, bullets, code blocks as appropriate).
+        """).strip()
 
     try:
         chat = client.chats.create(
@@ -170,14 +206,28 @@ def generate_initial_video_overview(user_video: 'UserVideo') -> str:
     return _stub_initial_video_overview(user_video)
 
 
-def _build_video_context(session: 'ChatSession') -> str:
+def _build_video_context(session: 'ChatSession', focus_video_id: str | None = None) -> tuple[str, bool, str]:
     """
-    Return a formatted string of all video transcripts attached to the session.
+    Return a tuple of (formatted_context_string, is_single_focus, target_video_title).
+    If focus_video_id is provided, only extracts context for that video.
     """
     from videos.models import Transcription
 
+    qs = session.session_videos.select_related('user_video__video')
+    target_title = ""
+    is_single_focus = False
+
+    if focus_video_id:
+        filtered = qs.filter(user_video__id=focus_video_id)
+        if filtered.exists():
+            qs = filtered
+            is_single_focus = True
+            first_match = qs.first()
+            if first_match and first_match.user_video and first_match.user_video.video:
+                target_title = first_match.user_video.video.title or ""
+
     blocks = []
-    for sv in session.session_videos.select_related('user_video__video').all():
+    for sv in qs.all():
         uv    = sv.user_video
         video = uv.video
         header = (
@@ -205,7 +255,8 @@ def _build_video_context(session: 'ChatSession') -> str:
                 'about this video, its channel, and its subject matter to answer the user\'s queries.)'
             )
 
-    return '\n\n---\n\n'.join(blocks) if blocks else 'No videos attached to this session.'
+    context_str = '\n\n---\n\n'.join(blocks) if blocks else 'No videos attached to this session.'
+    return context_str, is_single_focus, target_title
 
 
 def _build_chat_history(session: 'ChatSession', exclude_last: bool = True) -> list[types.Content]:

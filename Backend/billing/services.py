@@ -59,6 +59,8 @@ class UsageService:
         """Return True if the user has an active premium subscription with cache."""
         if not user or not user.is_authenticated:
             return False
+        if getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False):
+            return True
         cache_key = f"user_is_premium:{user.pk}"
         cached = cache.get(cache_key)
         if cached is not None:

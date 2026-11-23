@@ -108,18 +108,25 @@ class ChatMessageListCreateView(generics.ListCreateAPIView):
             )
 
         session = self._get_session()
+        focus_video_id = request.data.get('focus_video_id')
 
         # 1. Persist the user message
+        metadata = {}
+        if focus_video_id:
+            metadata['focus_video_id'] = focus_video_id
+
         user_msg = ChatMessage.objects.create(
             chat_session=session,
             role=ChatMessage.Role.USER,
             content=request.data.get('content', ''),
+            metadata=metadata or None,
         )
 
         # 2. Generate AI reply (Gemini or stub)
         ai_reply_text = _generate_ai_reply(
             user_content=user_msg.content,
             session=session,
+            focus_video_id=focus_video_id,
         )
 
         # 3. Persist the assistant message
@@ -127,6 +134,7 @@ class ChatMessageListCreateView(generics.ListCreateAPIView):
             chat_session=session,
             role=ChatMessage.Role.ASSISTANT,
             content=ai_reply_text,
+            metadata={'focus_video_id': focus_video_id} if focus_video_id else None,
         )
 
         # 4. Touch updated_at on the session
@@ -344,7 +352,7 @@ class ResearchSessionDetailView(generics.RetrieveDestroyAPIView):
 # AI helpers (powered by Gemini)
 # ═══════════════════════════════════════════════════════════
 
-def _generate_ai_reply(user_content: str, session: ChatSession) -> str:
+def _generate_ai_reply(user_content: str, session: ChatSession, focus_video_id: str | None = None) -> str:
     """
     Generate a Gemini reply grounded in the video transcript(s) attached to
     the chat session.  Falls back gracefully when no API key is configured.
@@ -352,6 +360,7 @@ def _generate_ai_reply(user_content: str, session: ChatSession) -> str:
     return gemini_service.generate_chat_reply(
         user_content=user_content,
         session=session,
+        focus_video_id=focus_video_id,
     )
 
 
