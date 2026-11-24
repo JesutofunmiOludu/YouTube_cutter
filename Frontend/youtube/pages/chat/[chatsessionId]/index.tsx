@@ -112,6 +112,7 @@ export default function ChatPage() {
   const [isLoading, setIsLoading] = useState(true)
   const [libraryVideos, setLibraryVideos] = useState<UserVideo[]>([])
   const [isIngesting, setIsIngesting] = useState(false)
+  const [selectedVideoIds, setSelectedVideoIds] = useState<Set<string>>(new Set())
 
   const sessionId     = (router.query.chatsessionId as string) ?? null
   const preVideoId    = (router.query.videoId as string) ?? null
@@ -189,10 +190,13 @@ export default function ChatPage() {
     }
   }, [sessionId, preVideoId, router.isReady, fetchSessions])
 
-  const handleSeek = useCallback((seconds: number) => {
-    const primaryVideo = activeSession?.videos?.[0]
-    if (primaryVideo?.id && !primaryVideo.id.startsWith('uv_')) {
-      window.open(`/workspace/${primaryVideo.id}?t=${Math.floor(seconds)}`, '_blank')
+  const handleSeek = useCallback((seconds: number, targetVideoId?: string) => {
+    const target = targetVideoId
+      ? activeSession?.videos?.find((v) => v.id === targetVideoId)
+      : activeSession?.videos?.[0]
+    const vid = target || activeSession?.videos?.[0]
+    if (vid?.id && !vid.id.startsWith('uv_')) {
+      window.open(`/workspace/${vid.id}?t=${Math.floor(seconds)}`, '_blank')
     }
   }, [activeSession])
 
@@ -319,7 +323,51 @@ export default function ChatPage() {
     }
   }
 
-  const handleSendMessage = useCallback(async (content: string) => {
+  const handleToggleVideoSelection = useCallback((video: UserVideo) => {
+    setSelectedVideoIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(video.id)) {
+        next.delete(video.id)
+      } else {
+        next.add(video.id)
+      }
+      return next
+    })
+  }, [])
+
+  const handleStartComparativeChat = useCallback(async () => {
+    if (selectedVideoIds.size < 2) return
+    try {
+      setIsIngesting(true)
+      const selectedVideos = libraryVideos.filter((v) => selectedVideoIds.has(v.id))
+      const titles = selectedVideos.map((v) => v.video?.title || 'Video').slice(0, 2).join(' & ')
+      const titleSuffix = selectedVideos.length > 2 ? ` (+${selectedVideos.length - 2})` : ''
+
+      const createRes = await apiClient.post('/chat/sessions/', {
+        title: `Compare: ${titles}${titleSuffix}`,
+      })
+      const newSessionId = createRes.data.id
+
+      for (const videoId of selectedVideoIds) {
+        await apiClient.post(`/chat/sessions/${newSessionId}/videos/`, {
+          user_video_id: videoId,
+        })
+      }
+
+      await fetchSessions()
+      setSelectedVideoIds(new Set())
+      router.push(`/chat/${newSessionId}`)
+      toast.success(`Comparative workspace ready with ${selectedVideos.length} videos!`)
+    } catch (err: any) {
+      console.error('Failed to create comparative chat', err)
+      const msg = err?.response?.data?.error?.message || 'Failed to start comparative chat.'
+      toast.error(msg)
+    } finally {
+      setIsIngesting(false)
+    }
+  }, [selectedVideoIds, libraryVideos, fetchSessions, router, toast])
+
+  const handleSendMessage = useCallback(async (content: string, focusVideoId?: string | null) => {
     if (!sessionId) return
     const tempUserMsgId = `m_temp_${Date.now()}`
     const userMsg: ChatMessage = {
@@ -336,6 +384,7 @@ export default function ChatPage() {
     try {
       await apiClient.post(`/chat/sessions/${sessionId}/messages/`, {
         content,
+        focus_video_id: focusVideoId || undefined,
       })
       const detailRes = await apiClient.get(`/chat/sessions/${sessionId}/`)
       setMessages(detailRes.data.messages || [])
@@ -347,7 +396,7 @@ export default function ChatPage() {
     } finally {
       setIsTyping(false)
     }
-  }, [sessionId, fetchSessions])
+  }, [sessionId, fetchSessions, toast])
 
   const handleDeleteSession = async (id: string) => {
     try {
@@ -435,6 +484,9 @@ export default function ChatPage() {
             onProcess={handleProcessFromBar}
             onSearch={handleSearchFromBar}
             onSelectLibraryVideo={handleSelectLibraryVideo}
+            selectedVideoIds={selectedVideoIds}
+            onToggleVideoSelection={handleToggleVideoSelection}
+            onStartComparativeChat={handleStartComparativeChat}
             libraryVideos={libraryVideos}
             isProcessing={isIngesting}
             actionButtonLabel="Start Chat"
@@ -458,4 +510,4 @@ export default function ChatPage() {
 
 ChatPage.getLayout = function getLayout(page: React.ReactElement) {
   return <AppShell>{page}</AppShell>
-}
+}

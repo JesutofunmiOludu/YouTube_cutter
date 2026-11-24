@@ -8,7 +8,7 @@
 // ============================================================
 
 import React from 'react'
-import { Sparkles, Play, Clock, FolderOpen, ArrowRight, Loader2 } from 'lucide-react'
+import { Sparkles, Play, Clock, FolderOpen, ArrowRight, Loader2, Check } from 'lucide-react'
 import { cn } from '@/utils/cn'
 import {
   UnifiedIngestionBar,
@@ -24,6 +24,9 @@ export interface VideoIngestionHeroProps {
   onProcess: (youtubeId: string, engine: TranscriptionEngine, format?: KnowledgeFormatType) => void | Promise<void>
   onSearch: (query: string, category: CategoryFilter, duration: string, order: string) => void
   onSelectLibraryVideo?: (video: UserVideo) => void | Promise<void>
+  selectedVideoIds?: Set<string>
+  onToggleVideoSelection?: (video: UserVideo) => void
+  onStartComparativeChat?: () => void
   libraryVideos?: UserVideo[]
   libraryLoading?: boolean
   isProcessing?: boolean
@@ -49,6 +52,9 @@ export const VideoIngestionHero: React.FC<VideoIngestionHeroProps> = ({
   onProcess,
   onSearch,
   onSelectLibraryVideo,
+  selectedVideoIds,
+  onToggleVideoSelection,
+  onStartComparativeChat,
   libraryVideos = [],
   libraryLoading = false,
   isProcessing = false,
@@ -100,21 +106,40 @@ export const VideoIngestionHero: React.FC<VideoIngestionHeroProps> = ({
         {/* ── Saved Library Videos Quick Pick ── */}
         {libraryVideos.length > 0 && onSelectLibraryVideo && (
           <div className="w-full space-y-3 pt-2 relative z-10">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between flex-wrap gap-2">
               <div className="flex items-center gap-2 text-[var(--color-text-secondary)]">
                 <FolderOpen className="w-4 h-4 text-primary-500" />
                 <span className="text-body-sm font-semibold text-[var(--color-text-primary)]">
-                  Or pick a video from your library
+                  Or pick from your library
                 </span>
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--color-bg-secondary)] border border-[var(--color-border-tertiary)] font-mono text-[var(--color-text-tertiary)]">
                   {libraryVideos.length} saved
                 </span>
+                {onToggleVideoSelection && (
+                  <span className="text-[11px] text-[var(--color-text-tertiary)] hidden sm:inline">
+                    (Select 2+ for comparative chat)
+                  </span>
+                )}
               </div>
+
+              {onStartComparativeChat && (selectedVideoIds?.size ?? 0) >= 2 && (
+                <button
+                  type="button"
+                  onClick={onStartComparativeChat}
+                  disabled={isProcessing}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-caption font-semibold shadow-sm transition-all active:scale-[0.98]"
+                >
+                  <Sparkles className="w-3.5 h-3.5 fill-current" />
+                  <span>Start Comparative Chat ({selectedVideoIds?.size})</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
               {libraryVideos.slice(0, 6).map((uv) => {
                 const vid = uv.video
+                const isSelected = selectedVideoIds?.has(uv.id)
                 const thumb =
                   vid?.thumbnail_url && !vid.thumbnail_url.includes('placeholder')
                     ? vid.thumbnail_url
@@ -125,15 +150,53 @@ export const VideoIngestionHero: React.FC<VideoIngestionHeroProps> = ({
                 return (
                   <div
                     key={uv.id}
-                    onClick={() => !isProcessing && onSelectLibraryVideo(uv)}
+                    onClick={() => {
+                      if (isProcessing) return
+                      if (onToggleVideoSelection && selectedVideoIds && selectedVideoIds.size > 0) {
+                        onToggleVideoSelection(uv)
+                      } else {
+                        onSelectLibraryVideo(uv)
+                      }
+                    }}
                     role="button"
                     tabIndex={0}
-                    onKeyDown={(e) => e.key === 'Enter' && onSelectLibraryVideo(uv)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        if (onToggleVideoSelection && selectedVideoIds && selectedVideoIds.size > 0) {
+                          onToggleVideoSelection(uv)
+                        } else {
+                          onSelectLibraryVideo(uv)
+                        }
+                      }
+                    }}
                     className={cn(
-                      'group flex flex-col rounded-xl border border-[var(--color-border-tertiary)] bg-[var(--color-bg-secondary)] overflow-hidden cursor-pointer',
-                      'hover:border-primary-500/50 hover:shadow-sm transition-all duration-200 text-left relative'
+                      'group flex flex-col rounded-xl border bg-[var(--color-bg-secondary)] overflow-hidden cursor-pointer transition-all duration-200 text-left relative',
+                      isSelected
+                        ? 'border-primary-500 ring-2 ring-primary-500/30 bg-primary-50/10'
+                        : 'border-[var(--color-border-tertiary)] hover:border-primary-500/50 hover:shadow-sm'
                     )}
                   >
+                    {/* Multi-select check toggle */}
+                    {onToggleVideoSelection && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onToggleVideoSelection(uv)
+                        }}
+                        className={cn(
+                          'absolute top-2 left-2 z-20 w-6 h-6 rounded-md flex items-center justify-center transition-all shadow-xs',
+                          isSelected
+                            ? 'bg-primary-600 text-white border border-primary-500'
+                            : 'bg-black/50 text-transparent hover:text-white/80 border border-white/60 backdrop-blur-xs'
+                        )}
+                        title={isSelected ? 'Deselect video' : 'Select for comparative chat'}
+                        aria-label={isSelected ? `Deselect ${vid?.title}` : `Select ${vid?.title} for comparative chat`}
+                      >
+                        <Check className="w-3.5 h-3.5 stroke-[3]" />
+                      </button>
+                    )}
+
                     {/* Thumbnail banner */}
                     <div className="relative w-full aspect-video bg-[var(--color-bg-tertiary)] overflow-hidden">
                       {thumb ? (
@@ -164,7 +227,7 @@ export const VideoIngestionHero: React.FC<VideoIngestionHeroProps> = ({
                       <div className="absolute inset-0 bg-primary-950/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                         <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-primary-600 text-white text-caption font-semibold shadow-md">
                           <Play className="w-3 h-3 fill-white" />
-                          <span>{actionButtonLabel}</span>
+                          <span>{isSelected ? 'Selected' : actionButtonLabel}</span>
                         </span>
                       </div>
                     </div>
