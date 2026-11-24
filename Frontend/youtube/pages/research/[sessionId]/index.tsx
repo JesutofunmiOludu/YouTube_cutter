@@ -50,6 +50,7 @@ import {
   ResearchVideoPlayer,
 } from '@/components/research'
 import { RelatedVideosSection } from '@/components/video/RelatedVideosSection'
+import { buildResearchMarkdown, downloadMarkdownFile, triggerPrintReport } from '../../../utils/researchExport'
 import type { SearchMode } from '@/components/research'
 import type { ResearchSession, UserVideo, VideoCut, SearchResult, VideoRecommendation, KnowledgeFormatType } from '@/types'
 
@@ -618,22 +619,21 @@ export default function ResearchPage() {
 
   // Export report
   const handleExport = () => {
-    if (!activeSession?.report_content) return
+    if (!activeSession) return
     try {
-      const blob = new Blob([activeSession.report_content], { type: 'text/markdown' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `${activeSession.title || 'research-report'}.md`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      URL.revokeObjectURL(url)
-      toast.success('Report exported as Markdown')
+      const markdown = buildResearchMarkdown(activeSession)
+      const filename = `${activeSession.title || 'research-report'}.md`
+      downloadMarkdownFile(filename, markdown)
+      toast.success('Report exported as Markdown with cited sources')
     } catch (err) {
       console.error('Export failed', err)
       toast.error('Export failed')
     }
+  }
+
+  // Print or save as PDF
+  const handlePrint = () => {
+    triggerPrintReport()
   }
 
   // Delete session
@@ -876,6 +876,7 @@ export default function ResearchPage() {
                 isPlayerOpen={isPlayerOpen}
                 onTogglePlayer={() => setIsPlayerOpen((prev) => !prev)}
                 onExport={handleExport}
+                onPrint={handlePrint}
               />
 
               {/* 2. Video Topic Highlights (The Core Feature) */}
@@ -965,10 +966,11 @@ export default function ResearchPage() {
 
                 {/* Primary Deep Research Report */}
                 {activeSession.report_content && (
-                  <div className="bg-[var(--color-bg-secondary)]/40 border border-[var(--color-border-tertiary)] rounded-2xl p-4 sm:p-6 shadow-xs">
+                  <div className="bg-[var(--color-bg-secondary)]/40 border border-[var(--color-border-tertiary)] rounded-2xl p-4 sm:p-6 shadow-xs print-report-card">
                     <ResearchReport
                       session={activeSession}
                       onExport={handleExport}
+                      onPrint={handlePrint}
                       className="border-0 shadow-none p-0"
                     />
                   </div>
@@ -1008,6 +1010,43 @@ export default function ResearchPage() {
           />
         )}
       </main>
+
+      {/* Executive Print Stylesheet */}
+      <style>{`
+        @media print {
+          aside,
+          nav,
+          header,
+          button,
+          .no-print,
+          [role="navigation"],
+          .command-dock,
+          .fixed {
+            display: none !important;
+          }
+          body,
+          main,
+          #__next {
+            background: #ffffff !important;
+            color: #111827 !important;
+            overflow: visible !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            width: 100% !important;
+            height: auto !important;
+          }
+          .print-report-card {
+            border: none !important;
+            box-shadow: none !important;
+            padding: 0 !important;
+            background: transparent !important;
+          }
+          a {
+            text-decoration: underline !important;
+            color: #1d4ed8 !important;
+          }
+        }
+      `}</style>
 
       {/* Delete Confirmation Modal */}
       <ConfirmModal

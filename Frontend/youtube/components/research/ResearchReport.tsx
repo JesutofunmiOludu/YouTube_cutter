@@ -10,7 +10,7 @@
 // ============================================================
 
 import React, { useMemo }      from 'react'
-import { Download, Globe, Clock, Sparkles, FileText, Brain, ShieldCheck, CheckCircle2, Loader2 } from 'lucide-react'
+import { Download, Globe, Clock, Sparkles, FileText, Brain, ShieldCheck, CheckCircle2, Loader2, Printer } from 'lucide-react'
 import { cn }                  from '@/utils/cn'
 import { Button } from '@components/ui/Button'
 import { Spinner, FormattedText } from '@components/ui'
@@ -60,6 +60,7 @@ export interface ResearchReportProps {
   session?:   ResearchSession | null
   isLoading?: boolean
   onExport?:  () => void
+  onPrint?:   () => void
   className?: string
 }
 
@@ -265,6 +266,7 @@ const ResearchReport: React.FC<ResearchReportProps> = ({
   session,
   isLoading   = false,
   onExport,
+  onPrint,
   className,
 }) => {
   const sections = useMemo(
@@ -299,17 +301,31 @@ const ResearchReport: React.FC<ResearchReportProps> = ({
           <h1 className="text-heading-lg text-[var(--color-text-primary)] flex-1">
             {session.title ?? 'Research report'}
           </h1>
-          {onExport && (
-            <Button
-              variant="secondary"
-              size="sm"
-              leftIcon={<Download className="w-3.5 h-3.5" />}
-              onClick={onExport}
-              className="shrink-0"
-            >
-              Export
-            </Button>
-          )}
+          <div className="flex items-center gap-2 shrink-0 no-print">
+            {onExport && (
+              <Button
+                variant="secondary"
+                size="sm"
+                leftIcon={<Download className="w-3.5 h-3.5" />}
+                onClick={onExport}
+                title="Download comprehensive Markdown (.md)"
+              >
+                Export .md
+              </Button>
+            )}
+            {onPrint && (
+              <Button
+                variant="ghost"
+                size="sm"
+                leftIcon={<Printer className="w-3.5 h-3.5" />}
+                onClick={onPrint}
+                title="Print or Save as Executive PDF"
+                className="hover:bg-[var(--color-bg-tertiary)] text-[var(--color-text-secondary)] border border-[var(--color-border-secondary)]"
+              >
+                Print / PDF
+              </Button>
+            )}
+          </div>
         </div>
 
         {/* Meta row */}

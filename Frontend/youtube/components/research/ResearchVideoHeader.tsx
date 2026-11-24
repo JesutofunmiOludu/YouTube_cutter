@@ -15,6 +15,7 @@ import {
   Play,
   Share2,
   Download,
+  Printer,
   CheckCircle2,
   Tv,
   Check,
@@ -37,6 +38,7 @@ export interface ResearchVideoHeaderProps {
   onTogglePlayer?: () => void
   isPlayerOpen?: boolean
   onExport?: () => void
+  onPrint?: () => void
   className?: string
 }
 
@@ -61,6 +63,7 @@ export const ResearchVideoHeader: React.FC<ResearchVideoHeaderProps> = ({
   onTogglePlayer,
   isPlayerOpen = false,
   onExport,
+  onPrint,
   className,
 }) => {
   const { toast } = useToast()
@@ -222,8 +225,22 @@ export const ResearchVideoHeader: React.FC<ResearchVideoHeaderProps> = ({
               leftIcon={<Download className="w-3.5 h-3.5" />}
               onClick={onExport}
               className="text-[12px]"
+              title="Download comprehensive Markdown (.md)"
             >
-              Export
+              Export .md
+            </Button>
+          )}
+
+          {onPrint && (
+            <Button
+              variant="ghost"
+              size="sm"
+              leftIcon={<Printer className="w-3.5 h-3.5" />}
+              onClick={onPrint}
+              className="text-[12px] border border-[var(--color-border-secondary)]"
+              title="Print or Save as Executive PDF"
+            >
+              Print / PDF
             </Button>
           )}
         </div>
