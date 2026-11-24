@@ -124,10 +124,20 @@ export const GENERAL_PILLS: StarterPill[] = [
   },
 ]
 
+export interface VideoMetaLike {
+  title?: string | null
+  description?: string | null
+  category?: string | null
+}
+
+export interface UserVideoLike {
+  video?: VideoMetaLike | null
+}
+
 /**
  * Detects the archetype of a video using category codes, title, and description keywords.
  */
-export function detectVideoType(userVideo?: { video?: { title?: string; description?: string; category?: string } } | null): VideoArchetype {
+export function detectVideoType(userVideo?: UserVideoLike | null): VideoArchetype {
   if (!userVideo || !userVideo.video) return 'general'
 
   const video = userVideo.video
@@ -173,7 +183,7 @@ export function detectVideoType(userVideo?: { video?: { title?: string; descript
  */
 export function getStarterPillsForScope(
   scope: 'all' | string,
-  userVideo?: { video?: { title?: string; description?: string; category?: string } } | null
+  userVideo?: UserVideoLike | null
 ): StarterPill[] {
   if (scope === 'all') {
     return COMPARATIVE_PILLS

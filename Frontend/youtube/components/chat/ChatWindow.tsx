@@ -35,6 +35,7 @@ import { IconButton }            from '@components/ui/Button'
 import { EmptyState, EmptyIcons } from '@components/ui'
 import { useToast }              from '@/components/ui/Toast'
 import { formatDuration }        from '@/components/video/VideoCard'
+import { getStarterPillsForScope, detectVideoType, StarterPill } from '../../utils/videoType'
 import type { ChatSession, ChatMessage, User, UserVideo } from '@/types'
 
 // ------------------------------------------------------------
@@ -54,9 +55,10 @@ const STARTER_PROMPTS = [
 
 export interface VideoOverviewContentProps {
   userVideo: UserVideo
-  onSeek?: (seconds: number) => void
+  onSeek?: (seconds: number, targetVideoId?: string) => void
   onSelectPrompt?: (prompt: string) => void
   isDrawer?: boolean
+  activeScope?: 'all' | string
 }
 
 export const VideoOverviewContent: React.FC<VideoOverviewContentProps> = ({
@@ -64,6 +66,7 @@ export const VideoOverviewContent: React.FC<VideoOverviewContentProps> = ({
   onSeek,
   onSelectPrompt,
   isDrawer = false,
+  activeScope = 'all',
 }) => {
   const video = userVideo.video
   const cuts = userVideo.cuts ?? []
@@ -71,6 +74,8 @@ export const VideoOverviewContent: React.FC<VideoOverviewContentProps> = ({
     video?.description ||
     'Video analysis and overview ready. Ask anything about this video to begin.'
   const [isExpandedSummary, setIsExpandedSummary] = useState(false)
+  const pills: StarterPill[] = getStarterPillsForScope(activeScope, userVideo)
+  const archetype = detectVideoType(userVideo)
 
   return (
     <div className={cn('flex flex-col gap-4 w-full', !isDrawer && 'max-w-2xl mx-auto py-2')}>
@@ -236,35 +241,41 @@ export const VideoOverviewContent: React.FC<VideoOverviewContentProps> = ({
         )}
       </div>
 
-      {/* Discussion Call to Action & Starter Prompts */}
+      {/* Discussion Call to Action & Dynamic Starter Prompts */}
       <div className="bg-primary-50/70 border border-primary-100 rounded-2xl p-4 flex flex-col gap-3">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-lg bg-primary-100 flex items-center justify-center text-primary-600 shrink-0">
             <MessageSquare className="w-4 h-4" />
           </div>
           <div>
-            <h4 className="text-body-sm font-semibold text-primary-950">
-              What would you like to talk about?
+            <h4 className="text-body-sm font-semibold text-primary-950 flex items-center gap-2">
+              <span>{activeScope === 'all' ? 'Compare Across Videos' : `Explore ${video?.title ? `"${video.title.slice(0, 30)}…"` : 'Video'}`}</span>
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase bg-primary-100 text-primary-800">
+                {activeScope === 'all' ? 'Comparative' : archetype}
+              </span>
             </h4>
             <p className="text-caption text-primary-700">
-              Click a topic above or select a starter prompt below:
+              {activeScope === 'all'
+                ? 'Select a comparative prompt or ask a question comparing concepts:'
+                : 'Click a topic above or select a tailored question below:'}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap gap-2 pt-1">
-          {STARTER_PROMPTS.map((prompt) => (
+          {pills.map((pill) => (
             <button
-              key={prompt}
+              key={pill.label}
               type="button"
-              onClick={() => onSelectPrompt?.(prompt)}
+              onClick={() => onSelectPrompt?.(pill.prompt)}
               className={cn(
                 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-caption font-medium text-left',
                 'bg-white border border-primary-200 text-primary-900 shadow-2xs hover:bg-primary-50 hover:border-primary-400 active:scale-[0.98] transition-all',
               )}
+              title={pill.prompt}
             >
               <Sparkles className="w-3 h-3 text-primary-500 shrink-0" />
-              <span>{prompt}</span>
+              <span>{pill.label}</span>
             </button>
           ))}
         </div>
@@ -319,10 +330,10 @@ export interface ChatWindowProps {
   currentUser?:   User | null
   isLoading?:     boolean
   isTyping?:      boolean
-  onSendMessage?: (content: string) => void
+  onSendMessage?: (content: string, focusVideoId?: string | null) => void
   onAddVideo?:    () => void
   onRemoveVideo?: (userVideoId: string) => void
-  onSeek?:        (seconds: number) => void
+  onSeek?:        (seconds: number, targetVideoId?: string) => void
   className?:     string
 }
 
@@ -345,8 +356,26 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
   const [input,      setInput]      = useState('')
   const [showDrawer, setShowDrawer] = useState(false)
   const [selectedVideoIdx, setSelectedVideoIdx] = useState(0)
+  const [activeScope, setActiveScope] = useState<'all' | string>('all')
   const messagesRef                 = useRef<HTMLDivElement>(null)
   const inputRef                    = useRef<HTMLTextAreaElement>(null)
+
+  const messages  = session?.messages ?? []
+  const videos    = session?.videos   ?? []
+  const canSend   = input.trim().length > 0 && !isLoading
+
+  const currentVideo = videos[selectedVideoIdx] || videos[0]
+  const totalCutsCount = videos.reduce((acc, v) => acc + (v.cuts?.length ?? 0), 0)
+
+  // Auto-sync scope when videos change
+  useEffect(() => {
+    if (videos.length === 1) {
+      setActiveScope(videos[0].id)
+      setSelectedVideoIdx(0)
+    } else if (videos.length > 1 && activeScope !== 'all' && !videos.some((v) => v.id === activeScope)) {
+      setActiveScope('all')
+    }
+  }, [videos, activeScope])
 
   // Auto-scroll to bottom on new messages
   useEffect(() => {
@@ -357,10 +386,11 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
   const handleSend = useCallback(() => {
     const trimmed = input.trim()
     if (!trimmed) return
-    onSendMessage?.(trimmed)
+    const focusId = activeScope === 'all' ? null : activeScope
+    onSendMessage?.(trimmed, focusId)
     setInput('')
     inputRef.current?.focus()
-  }, [input, onSendMessage])
+  }, [input, activeScope, onSendMessage])
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // Send on Enter (without Shift)
@@ -370,20 +400,19 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
     }
   }
 
-  const messages  = session?.messages ?? []
-  const videos    = session?.videos   ?? []
-  const canSend   = input.trim().length > 0 && !isLoading
-
-  const currentVideo = videos[selectedVideoIdx] || videos[0]
-  const totalCutsCount = videos.reduce((acc, v) => acc + (v.cuts?.length ?? 0), 0)
-
   const handleAddVideoClick = () => {
-    if (videos.length >= 1) {
+    const isPrem = (currentUser as any)?.is_staff || (currentUser as any)?.is_superuser || (currentUser as any)?.subscription?.plan?.name?.toLowerCase() === 'premium'
+    if (videos.length >= 1 && !isPrem) {
       toast.error('Multi-video chat sessions require a Premium subscription. Please upgrade to Premium.')
       return
     }
     onAddVideo?.()
   }
+
+  const handleSeekVideo = useCallback((seconds: number) => {
+    const targetVideoId = activeScope === 'all' ? currentVideo?.id : activeScope
+    onSeek?.(seconds, targetVideoId)
+  }, [activeScope, currentVideo, onSeek])
 
   return (
     <div className={cn('relative flex flex-col h-full overflow-hidden', className)}>
@@ -469,6 +498,61 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
         </div>
       </div>
 
+      {/* ── Active Scope Selector Strip (when multiple videos attached) ── */}
+      {videos.length > 1 && (
+        <div className="shrink-0 flex items-center gap-1.5 px-4 py-2 border-b border-[var(--color-border-tertiary)] bg-[var(--color-bg-secondary)] overflow-x-auto scrollbar-none z-10">
+          <span className="text-[11px] font-semibold text-[var(--color-text-tertiary)] uppercase tracking-wider shrink-0 mr-1">
+            Focus:
+          </span>
+          <button
+            type="button"
+            onClick={() => setActiveScope('all')}
+            className={cn(
+              'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-caption font-semibold transition-all shrink-0',
+              activeScope === 'all'
+                ? 'bg-primary-600 text-white shadow-2xs'
+                : 'bg-[var(--color-bg-tertiary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)] hover:text-[var(--color-text-primary)] border border-[var(--color-border-tertiary)]'
+            )}
+          >
+            <span>🌐 All Videos (Compare)</span>
+            <span
+              className={cn(
+                'px-1.5 py-0.2 rounded-full text-[10px]',
+                activeScope === 'all'
+                  ? 'bg-primary-700/60 text-white'
+                  : 'bg-[var(--color-bg-secondary)] text-[var(--color-text-tertiary)]'
+              )}
+            >
+              {videos.length}
+            </span>
+          </button>
+
+          {videos.map((uv, idx) => {
+            const isActive = activeScope === uv.id
+            return (
+              <button
+                key={uv.id}
+                type="button"
+                onClick={() => {
+                  setActiveScope(uv.id)
+                  setSelectedVideoIdx(idx)
+                }}
+                className={cn(
+                  'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-caption font-medium transition-all shrink-0 max-w-[200px]',
+                  isActive
+                    ? 'bg-primary-50 text-primary-800 border-2 border-primary-500 font-semibold shadow-2xs dark:bg-primary-950/40 dark:text-primary-300'
+                    : 'bg-[var(--color-bg-primary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-tertiary)] border border-[var(--color-border-tertiary)]'
+                )}
+                title={`Focus specifically on: ${uv.video.title}`}
+              >
+                <Video className="w-3 h-3 shrink-0" />
+                <span className="truncate">{uv.video.title}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+
       {/* ── Slide-over drawer: Summary & Topics (accessible anytime) ── */}
       {showDrawer && currentVideo && (
         <div className="absolute inset-y-0 right-0 z-30 w-full sm:w-[420px] bg-[var(--color-bg-primary)] border-l border-[var(--color-border-tertiary)] shadow-2xl flex flex-col animate-in slide-in-from-right duration-200">
@@ -513,9 +597,11 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
           <div className="flex-1 overflow-y-auto p-4">
             <VideoOverviewContent
               userVideo={currentVideo}
-              onSeek={onSeek}
+              onSeek={handleSeekVideo}
+              activeScope={activeScope}
               onSelectPrompt={(p) => {
-                onSendMessage?.(p)
+                const focusId = activeScope === 'all' ? null : activeScope
+                onSendMessage?.(p, focusId)
                 if (typeof window !== 'undefined' && window.innerWidth < 640) {
                   setShowDrawer(false)
                 }
@@ -538,8 +624,12 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
           videos.length > 0 ? (
             <VideoOverviewContent
               userVideo={currentVideo}
-              onSeek={onSeek}
-              onSelectPrompt={(p) => onSendMessage?.(p)}
+              onSeek={handleSeekVideo}
+              activeScope={activeScope}
+              onSelectPrompt={(p) => {
+                const focusId = activeScope === 'all' ? null : activeScope
+                onSendMessage?.(p, focusId)
+              }}
             />
           ) : (
             <EmptyState
@@ -556,7 +646,7 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
                 key={msg.id}
                 message={msg}
                 user={currentUser}
-                onSeek={onSeek}
+                onSeek={handleSeekVideo}
               />
             ))}
             {messages.length === 1 && messages[0].role === 'assistant' && (
@@ -566,18 +656,22 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
                   Suggested questions:
                 </p>
                 <div className="flex flex-wrap gap-2">
-                  {STARTER_PROMPTS.map((prompt) => (
+                  {getStarterPillsForScope(activeScope, currentVideo).map((pill: StarterPill) => (
                     <button
-                      key={prompt}
+                      key={pill.label}
                       type="button"
-                      onClick={() => onSendMessage?.(prompt)}
+                      onClick={() => {
+                        const focusId = activeScope === 'all' ? null : activeScope
+                        onSendMessage?.(pill.prompt, focusId)
+                      }}
                       className={cn(
                         'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-caption font-medium text-left',
                         'bg-[var(--color-bg-primary)] border border-[var(--color-border-secondary)] text-[var(--color-text-secondary)]',
                         'hover:text-primary-600 hover:border-primary-300 hover:bg-primary-50/50 active:scale-[0.98] transition-all',
                       )}
+                      title={pill.prompt}
                     >
-                      <span>{prompt}</span>
+                      <span>{pill.label}</span>
                     </button>
                   ))}
                 </div>
