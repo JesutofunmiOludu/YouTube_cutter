@@ -1038,3 +1038,400 @@ class SegmentChatView(APIView):
             'end_seconds': end_seconds,
         })
 
+
+# ── GET/POST /api/videos/<video_pk>/share/ ──────────────────
+class UserVideoShareView(APIView):
+    """
+    Manage public share status and secret share_token for a UserVideo canvas.
+    Owner-only endpoint.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, video_pk):
+        try:
+            user_video = UserVideo.objects.get(pk=video_pk, user=request.user)
+        except UserVideo.DoesNotExist:
+            return Response(
+                {'error': {'code': 'not_found', 'message': 'Video not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if not user_video.share_token:
+            user_video.share_token = uuid.uuid4()
+            user_video.save(update_fields=['share_token'])
+
+        return Response({
+            'is_public': user_video.is_public,
+            'share_token': str(user_video.share_token),
+        })
+
+    def post(self, request, video_pk):
+        try:
+            user_video = UserVideo.objects.get(pk=video_pk, user=request.user)
+        except UserVideo.DoesNotExist:
+            return Response(
+                {'error': {'code': 'not_found', 'message': 'Video not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        regenerate = request.data.get('regenerate', False)
+        is_public = request.data.get('is_public')
+
+        update_fields = []
+        if regenerate or not user_video.share_token:
+            user_video.share_token = uuid.uuid4()
+            update_fields.append('share_token')
+
+        if is_public is not None:
+            user_video.is_public = bool(is_public)
+            update_fields.append('is_public')
+
+        if update_fields:
+            user_video.save(update_fields=update_fields)
+
+        return Response({
+            'is_public': user_video.is_public,
+            'share_token': str(user_video.share_token),
+        })
+
+
+# ── GET /api/videos/public/canvas/<share_token>/ ────────────
+class PublicCanvasDetailView(APIView):
+    """
+    Public metadata view for a shared read-only canvas.
+    Requires no authentication, but requires user_video.is_public = True.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request, share_token):
+        try:
+            user_video = UserVideo.objects.select_related('video').get(
+                share_token=share_token,
+                is_public=True,
+            )
+        except UserVideo.DoesNotExist:
+            return Response(
+                {'error': {'code': 'not_found', 'message': 'This canvas is private or does not exist.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        video = user_video.video
+        return Response({
+            'share_token': str(user_video.share_token),
+            'preferred_format': user_video.preferred_format,
+            'video': {
+                'id': str(video.id),
+                'youtube_id': video.youtube_id,
+                'title': video.title,
+                'description': video.description,
+                'channel_name': video.channel_name,
+                'duration_seconds': video.duration_seconds,
+                'thumbnail_url': video.thumbnail_url,
+            },
+        })
+
+
+# ── GET /api/videos/public/canvas/<share_token>/formats/<format_type>/ ──
+class PublicCanvasFormatView(APIView):
+    """
+    Public read-only knowledge format endpoint for shared canvases.
+    Requires no authentication, but requires user_video.is_public = True.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request, share_token, format_type):
+        valid_formats = VideoKnowledgeFormat.FormatType.values
+        if format_type not in valid_formats:
+            return Response(
+                {
+                    'error': {
+                        'code': 'invalid_format',
+                        'message': f"Invalid format '{format_type}'. Must be one of: {', '.join(valid_formats)}",
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            user_video = UserVideo.objects.select_related('video').prefetch_related('cuts').get(
+                share_token=share_token,
+                is_public=True,
+            )
+        except UserVideo.DoesNotExist:
+            return Response(
+                {'error': {'code': 'not_found', 'message': 'This canvas is private or does not exist.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Retrieve existing format record or generate if missing
+        format_record = VideoKnowledgeFormat.objects.filter(
+            user_video=user_video,
+            format_type=format_type,
+        ).first()
+
+        if not format_record:
+            from .ai_service import generate_knowledge_format
+            format_record = generate_knowledge_format(user_video, format_type)
+
+        raw_data = format_record.data if isinstance(format_record.data, dict) else {}
+        return Response({
+            'format_type': format_type,
+            'central_theme': format_record.central_theme,
+            'video_title': raw_data.get('video_title', user_video.video.title),
+            'groups': raw_data.get('groups', []),
+            'nodes': raw_data.get('nodes', []),
+            'takeaways': raw_data.get('takeaways', []),
+            'metadata': raw_data.get('metadata', {}),
+            'data': format_record.data,
+            'updated_at': format_record.updated_at,
+        })
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Track 2: Export Bundle & Stitched Highlight Reel Views
+# ─────────────────────────────────────────────────────────────────────────────
+
+_BUNDLE_JOBS: dict[str, dict] = {}
+
+
+def _run_bundle_export_in_background(user_video_id: str) -> None:
+    from .utils import build_export_bundle_zip
+    try:
+        user_video = UserVideo.objects.select_related('video').prefetch_related('cuts').get(pk=user_video_id)
+        zip_path = build_export_bundle_zip(user_video)
+        _BUNDLE_JOBS[str(user_video_id)] = {
+            'status': 'ready',
+            'path': zip_path,
+        }
+    except Exception as exc:
+        import traceback
+        print(f"[bundle-export] ERROR for user_video {user_video_id}: {exc}\n{traceback.format_exc()}")
+        _BUNDLE_JOBS[str(user_video_id)] = {
+            'status': 'failed',
+            'error': str(exc),
+        }
+
+
+class VideoExportBundleView(APIView):
+    """
+    Trigger generation of a comprehensive ZIP bundle for all approved cuts.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, video_pk):
+        import os
+        import threading
+        from django.conf import settings as dj_settings
+
+        try:
+            user_video = UserVideo.objects.select_related('video').prefetch_related('cuts').get(
+                pk=video_pk, user=request.user
+            )
+        except UserVideo.DoesNotExist:
+            return Response(
+                {'error': {'code': 'not_found', 'message': 'Video not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        approved_count = user_video.cuts.filter(user_approved=True).count()
+        if approved_count == 0:
+            return Response(
+                {'error': {'code': 'no_approved_cuts', 'message': 'No approved cuts to bundle.'}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        video_id_str = str(user_video.id)
+        current_job = _BUNDLE_JOBS.get(video_id_str)
+        if current_job and current_job.get('status') == 'processing':
+            return Response({
+                'status': 'processing',
+                'message': 'Export bundle is currently being prepared.',
+            }, status=status.HTTP_202_ACCEPTED)
+
+        # Check if already generated and exists
+        safe_title = ''.join(
+            c if c.isalnum() or c in (' ', '-', '_') else '_'
+            for c in (user_video.video.title or 'export')
+        ).strip()[:50]
+        zip_filename = f"{user_video.id}_{safe_title}_bundle.zip"
+        zip_path = str(dj_settings.CUTS_DIR / zip_filename)
+
+        all_ready = not user_video.cuts.filter(user_approved=True).exclude(
+            download_status=VideoCut.DownloadStatus.READY
+        ).exists()
+
+        if all_ready and os.path.exists(zip_path) and os.path.getsize(zip_path) > 0:
+            _BUNDLE_JOBS[video_id_str] = {'status': 'ready', 'path': zip_path}
+            return Response({
+                'status': 'ready',
+                'download_url': f"/api/videos/{video_pk}/export/bundle/download/",
+            }, status=status.HTTP_200_OK)
+
+        # Launch background worker
+        _BUNDLE_JOBS[video_id_str] = {'status': 'processing'}
+        thread = threading.Thread(
+            target=_run_bundle_export_in_background,
+            args=(video_id_str,),
+            daemon=True,
+            name=f"bundle-{video_id_str}",
+        )
+        thread.start()
+
+        return Response({
+            'status': 'processing',
+            'message': 'Generating export bundle in background.',
+        }, status=status.HTTP_202_ACCEPTED)
+
+
+class VideoExportBundleStatusView(APIView):
+    """
+    Check the status of the export bundle generation.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, video_pk):
+        import os
+        from django.conf import settings as dj_settings
+
+        try:
+            user_video = UserVideo.objects.select_related('video').prefetch_related('cuts').get(
+                pk=video_pk, user=request.user
+            )
+        except UserVideo.DoesNotExist:
+            return Response(
+                {'error': {'code': 'not_found', 'message': 'Video not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        video_id_str = str(user_video.id)
+        job = _BUNDLE_JOBS.get(video_id_str)
+
+        # Also check disk directly if job status wasn't tracked in memory
+        safe_title = ''.join(
+            c if c.isalnum() or c in (' ', '-', '_') else '_'
+            for c in (user_video.video.title or 'export')
+        ).strip()[:50]
+        zip_filename = f"{user_video.id}_{safe_title}_bundle.zip"
+        zip_path = str(dj_settings.CUTS_DIR / zip_filename)
+
+        if os.path.exists(zip_path) and os.path.getsize(zip_path) > 0 and (not job or job.get('status') != 'processing'):
+            return Response({
+                'status': 'ready',
+                'download_url': f"/api/videos/{video_pk}/export/bundle/download/",
+            }, status=status.HTTP_200_OK)
+
+        if job:
+            if job.get('status') == 'ready':
+                return Response({
+                    'status': 'ready',
+                    'download_url': f"/api/videos/{video_pk}/export/bundle/download/",
+                }, status=status.HTTP_200_OK)
+            elif job.get('status') == 'processing':
+                return Response({
+                    'status': 'processing',
+                }, status=status.HTTP_200_OK)
+            elif job.get('status') == 'failed':
+                return Response({
+                    'status': 'failed',
+                    'error': job.get('error', 'Bundle generation failed.'),
+                }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        return Response({
+            'status': 'not_started',
+        }, status=status.HTTP_200_OK)
+
+
+class VideoExportBundleDownloadView(APIView):
+    """
+    Download the generated ZIP bundle file.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, video_pk):
+        import os
+        from django.http import FileResponse
+        from django.conf import settings as dj_settings
+
+        try:
+            user_video = UserVideo.objects.select_related('video').get(
+                pk=video_pk, user=request.user
+            )
+        except UserVideo.DoesNotExist:
+            return Response(
+                {'error': {'code': 'not_found', 'message': 'Video not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        safe_title = ''.join(
+            c if c.isalnum() or c in (' ', '-', '_') else '_'
+            for c in (user_video.video.title or 'export')
+        ).strip()[:50]
+        zip_filename = f"{user_video.id}_{safe_title}_bundle.zip"
+        zip_path = str(dj_settings.CUTS_DIR / zip_filename)
+
+        # If not already built, build synchronously if all cuts are ready
+        if not os.path.exists(zip_path):
+            from .utils import build_export_bundle_zip
+            try:
+                zip_path = build_export_bundle_zip(user_video)
+            except Exception as e:
+                return Response(
+                    {'error': {'code': 'bundle_failed', 'message': str(e)}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        download_filename = f"{safe_title}_export_bundle.zip"
+        return FileResponse(
+            open(zip_path, 'rb'),
+            content_type='application/zip',
+            as_attachment=True,
+            filename=download_filename,
+        )
+
+
+class VideoHighlightDownloadView(APIView):
+    """
+    Download the stitched highlight reel .mp4 containing all approved clips.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, video_pk):
+        import os
+        from django.http import FileResponse
+        from django.conf import settings as dj_settings
+        from .utils import build_stitched_highlight_reel
+
+        try:
+            user_video = UserVideo.objects.select_related('video').prefetch_related('cuts').get(
+                pk=video_pk, user=request.user
+            )
+        except UserVideo.DoesNotExist:
+            return Response(
+                {'error': {'code': 'not_found', 'message': 'Video not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        safe_title = ''.join(
+            c if c.isalnum() or c in (' ', '-', '_') else '_'
+            for c in (user_video.video.title or 'highlight')
+        ).strip()[:50]
+        output_filename = f"highlight_{user_video.id}_{safe_title}.mp4"
+        highlight_path = str(dj_settings.CUTS_DIR / output_filename)
+
+        if not os.path.exists(highlight_path):
+            try:
+                highlight_path = build_stitched_highlight_reel(user_video)
+            except Exception as e:
+                return Response(
+                    {'error': {'code': 'highlight_failed', 'message': str(e)}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        return FileResponse(
+            open(highlight_path, 'rb'),
+            content_type='video/mp4',
+            as_attachment=True,
+            filename=f"{safe_title}_highlight_reel.mp4",
+        )
+
+
+
