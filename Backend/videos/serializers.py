@@ -78,10 +78,12 @@ class UserVideoSerializer(serializers.ModelSerializer):
             'id', 'video', 'cuts', 'youtube_id', 'transcription_mode',
             'preferred_format', 'storage_type', 'file_url',
             'processing_status', 'processing_stage', 'saved_at', 'last_accessed_at',
+            'is_public', 'share_token',
         )
         read_only_fields = (
             'id', 'video', 'cuts', 'file_url',
             'processing_status', 'processing_stage', 'saved_at', 'last_accessed_at',
+            'share_token',
         )
 
     def validate_storage_type(self, value):

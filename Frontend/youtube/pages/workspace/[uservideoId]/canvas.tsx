@@ -40,6 +40,7 @@ import {
   CheatsheetBoard,
   TimelineStream,
   SegmentFocusModal,
+  ShareModal,
 } from '@/components/canvas'
 import type {
   KnowledgeFormatType,
@@ -115,6 +116,7 @@ export default function KnowledgeCanvasPage() {
   // Segment focus modal state
   const [selectedNode, setSelectedNode] = useState<KnowledgeNode | null>(null)
   const [isModalOpen, setIsModalOpen] = useState(false)
+  const [isShareModalOpen, setIsShareModalOpen] = useState(false)
 
   // Full video player modal
   const [showFullPlayerModal, setShowFullPlayerModal] = useState(false)
@@ -337,6 +339,17 @@ export default function KnowledgeCanvasPage() {
             </select>
           </div>
 
+          {/* Share Button */}
+          <button
+            type="button"
+            onClick={() => setIsShareModalOpen(true)}
+            title="Share Knowledge Canvas"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 shadow-xs transition-all active:scale-95"
+          >
+            <Share2 className="w-3.5 h-3.5 text-indigo-600" />
+            <span className="hidden sm:inline">Share</span>
+          </button>
+
           {/* Regenerate AI Format Button */}
           <button
             onClick={() => fetchFormatData(true)}
@@ -474,6 +487,20 @@ export default function KnowledgeCanvasPage() {
           hasNext={hasNext}
         />
       )}
+
+      {/* ── Public Share Modal ── */}
+      <ShareModal
+        isOpen={isShareModalOpen}
+        onClose={() => setIsShareModalOpen(false)}
+        userVideoId={String(uservideoId)}
+        activeFormat={activeFormat}
+        videoTitle={userVideo?.video?.title}
+        initialIsPublic={userVideo?.is_public}
+        initialShareToken={userVideo?.share_token}
+        onShareStateChange={(isPub, token) => {
+          setUserVideo((prev) => (prev ? { ...prev, is_public: isPub, share_token: token } : null))
+        }}
+      />
     </div>
   )
 }

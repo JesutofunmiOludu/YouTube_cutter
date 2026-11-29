@@ -8,6 +8,7 @@ export { CanvasToolbar } from './CanvasToolbar'
 export { CanvasEdges } from './CanvasEdges'
 export { CanvasMinimap } from './CanvasMinimap'
 export { SegmentFocusModal } from './SegmentFocusModal'
+export { ShareModal } from './ShareModal'
 
 // Specialized visual format renderers
 export { MindmapCanvas } from './formats/MindmapCanvas'

@@ -157,6 +157,8 @@ export interface UserVideo {
   processing_status: ProcessingStatus
   processing_stage?: ProcessingStage
   preferred_format?: KnowledgeFormatType
+  is_public?:        boolean
+  share_token?:      string
   saved_at:          string
   last_accessed_at:  Nullable<string>
   cuts?:             VideoCut[]

@@ -54,6 +54,7 @@ import {
   ArrowRight,
   Mic,
   Share2,
+  PlayCircle,
 } from 'lucide-react'
 import { cn }              from '@/utils/cn'
 import { Spinner }         from '@/components/ui/Spinner'
@@ -67,6 +68,7 @@ import { apiClient }       from '@/utils/apiClient'
 import { useSubscription }  from '@/hooks/useSubscription'
 import { UpgradeModal }     from '@/components/ui/UpgradeModal'
 import type { GatedFeature } from '@/hooks/useSubscription'
+import SegmentPreviewPlayer from '@/components/video/SegmentPreviewPlayer'
 import type {
   UserVideo,
   VideoCut,
@@ -592,12 +594,16 @@ function CutClipsPanel({
   onDownloadAll,
   onDownload,
   onSeek,
+  onPreview,
+  isExportingBundle = false,
 }: {
   cuts:          VideoCut[]
   userVideoId:   string
   onDownloadAll: () => void
   onDownload:    (cut: VideoCut) => Promise<void>
   onSeek:        (s: number) => void
+  onPreview:     () => void
+  isExportingBundle?: boolean
 }) {
   const { canUse } = useSubscription()
   const canBatchDownload = canUse('batch_download')
@@ -608,6 +614,10 @@ function CutClipsPanel({
   const totalApprovedSec = useMemo(() => {
     return approved.reduce((acc, c) => acc + Math.max(0, c.end_seconds - c.start_seconds), 0)
   }, [approved])
+
+  const allApprovedReady = approved.length > 0 && approved.every((c) => c.download_status === 'ready')
+  const anyApprovedProcessing = approved.some((c) => c.download_status === 'processing')
+  const anyApprovedFailed = approved.some((c) => c.download_status === 'failed')
 
   async function handleDownloadCut(cut: VideoCut) {
     setDownloadingIds((prev) => new Set(prev).add(cut.id))
@@ -630,11 +640,39 @@ function CutClipsPanel({
             Total duration: {formatDuration(totalApprovedSec)}
           </p>
         </div>
-        {approved.length > 0 && (
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200/60 dark:border-emerald-800/60">
-            <Check className="w-2.5 h-2.5" /> Ready
-          </span>
-        )}
+        <div className="flex items-center gap-2">
+          {allApprovedReady ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200/60 dark:border-emerald-800/60">
+              <Check className="w-2.5 h-2.5" /> Ready
+            </span>
+          ) : anyApprovedProcessing ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-400 border border-indigo-200/60 dark:border-indigo-800/60">
+              <Loader2 className="w-2.5 h-2.5 animate-spin" /> Cutting…
+            </span>
+          ) : anyApprovedFailed ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400 border border-rose-200/60 dark:border-rose-800/60">
+              <AlertCircle className="w-2.5 h-2.5" /> Needs Retry
+            </span>
+          ) : approved.length > 0 ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--color-bg-secondary)] text-[var(--color-text-secondary)] border border-[var(--color-border-tertiary)]">
+              <Scissors className="w-2.5 h-2.5" /> Approved
+            </span>
+          ) : null}
+          <button
+            onClick={onPreview}
+            disabled={approved.length === 0}
+            title={approved.length === 0 ? 'Approve at least one clip to preview' : 'Preview all approved clips end-to-end'}
+            aria-label="Preview all approved clips"
+            className={cn(
+              'w-7 h-7 rounded-full flex items-center justify-center transition-colors border',
+              approved.length > 0
+                ? 'border-primary-200 bg-primary-50 text-primary-600 hover:bg-primary-100 dark:bg-primary-950/40 dark:border-primary-800 dark:text-primary-400'
+                : 'border-[var(--color-border-tertiary)] text-[var(--color-text-tertiary)] opacity-40 cursor-not-allowed',
+            )}
+          >
+            <PlayCircle className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* List */}
@@ -734,16 +772,25 @@ function CutClipsPanel({
         {canBatchDownload ? (
           <button
             onClick={onDownloadAll}
-            disabled={approved.length === 0}
+            disabled={approved.length === 0 || isExportingBundle}
             className={cn(
               'w-full flex items-center justify-center gap-2 h-11 rounded-xl text-body-sm font-semibold transition-all duration-fast shadow-2xs',
-              approved.length > 0
+              approved.length > 0 && !isExportingBundle
                 ? 'bg-primary-600 text-white hover:bg-primary-700 shadow-primary-500/20'
                 : 'bg-[var(--color-bg-secondary)] border border-[var(--color-border-secondary)] text-[var(--color-text-tertiary)] opacity-40 cursor-not-allowed',
             )}
           >
-            <Download className="w-4 h-4" aria-hidden="true" />
-            <span>Export All Approved (.ZIP)</span>
+            {isExportingBundle ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                <span>Preparing ZIP Bundle…</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-4 h-4" aria-hidden="true" />
+                <span>Export All Approved (.ZIP)</span>
+              </>
+            )}
           </button>
         ) : (
           <button
@@ -1975,6 +2022,8 @@ export default function WorkspacePage() {
 
   const [currentTime, setCurrentTime] = useState(0)
   const [isVideoPlaying, setIsVideoPlaying] = useState(false)
+  const [showPreview, setShowPreview] = useState(false)
+  const [isExportingBundle, setIsExportingBundle] = useState(false)
   const [leftTab,     setLeftTab]     = useState<LeftTab>('transcripts')
   const [mobileTab,   setMobileTab]   = useState<'cuts' | 'transcripts' | 'chat' | 'research'>('cuts')
 
@@ -2436,19 +2485,66 @@ export default function WorkspacePage() {
     }
   }, [userVideoId, toast, triggerApiDownload])
 
-  /** Download all ready clips via the blob approach. */
+  /** Download all approved clips as a server-side ZIP export bundle (including highlight reel and transcripts). */
   const handleDownloadAll = useCallback(async () => {
-    const readyCuts = cuts.filter(
-      (c) => c.user_approved && c.download_status === 'ready' && !!c.download_url
-    )
-    if (readyCuts.length === 0) {
-      toast.warning('No clips are ready yet. Cut your clips first.')
+    const approved = cuts.filter((c) => c.user_approved)
+    if (approved.length === 0) {
+      toast.warning('No approved clips to export. Mark clips as approved first.')
       return
     }
-    for (const c of readyCuts) {
-      await triggerApiDownload(c)
+
+    setIsExportingBundle(true)
+    toast.info('Preparing your ZIP export bundle and stitched highlight reel…')
+
+    try {
+      const res = await apiClient.post(`/videos/${userVideoId}/export/bundle/`)
+
+      const pollStatus = async (): Promise<string> => {
+        const statusRes = await apiClient.get(`/videos/${userVideoId}/export/bundle/status/`)
+        if (statusRes.data.status === 'ready') {
+          return statusRes.data.download_url
+        }
+        if (statusRes.data.status === 'failed') {
+          throw new Error(statusRes.data.error || 'Export bundle generation failed.')
+        }
+        // Poll every 2.5 seconds
+        await new Promise((r) => setTimeout(r, 2500))
+        return pollStatus()
+      }
+
+      if (res.data.status !== 'ready') {
+        await pollStatus()
+      }
+
+      // Download the zip archive through the API blob endpoint
+      const fileRes = await apiClient.get(`/videos/${userVideoId}/export/bundle/download/`, {
+        responseType: 'blob',
+      })
+      const blob = new Blob([fileRes.data], { type: 'application/zip' })
+      const url = window.URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      const safeTitle = (userVideo?.video?.title || 'video').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40)
+      link.setAttribute('download', `${safeTitle}_export_bundle.zip`)
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.URL.revokeObjectURL(url)
+
+      // Refresh cuts so UI reflects the ready download statuses
+      const uvRes = await apiClient.get(`/videos/${userVideoId}/?touch=true`)
+      if (uvRes.data?.cuts) {
+        setCuts(uvRes.data.cuts)
+      }
+
+      toast.success('ZIP export bundle downloaded successfully!')
+    } catch (err: any) {
+      const msg = err?.response?.data?.error?.message || err?.message || 'Failed to generate export bundle.'
+      toast.error(msg)
+    } finally {
+      setIsExportingBundle(false)
     }
-  }, [cuts, toast, triggerApiDownload])
+  }, [cuts, userVideoId, userVideo, toast])
 
   // Chat actions
   const handleSendMessage = useCallback(async (content: string) => {
@@ -3161,6 +3257,15 @@ export default function WorkspacePage() {
             onDownload={handleDownloadCut}
             onDownloadAll={handleDownloadAll}
             onSeek={seekPlayer}
+            isExportingBundle={isExportingBundle}
+            onPreview={() => {
+              // Pause the main player before opening preview if ready
+              const ref = (window as unknown as Record<string, unknown>)['__playerRef__'] as React.MutableRefObject<YTPlayer | null> | undefined
+              if (typeof ref?.current?.pauseVideo === 'function') {
+                ref.current.pauseVideo()
+              }
+              setShowPreview(true)
+            }}
           />
         </div>
       </div>
@@ -3242,6 +3347,16 @@ export default function WorkspacePage() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* ── Segment Preview Player overlay ── */}
+      {showPreview && userVideo && (
+        <SegmentPreviewPlayer
+          youtubeId={userVideo.video.youtube_id}
+          cuts={cuts}
+          userVideoId={userVideoId}
+          onClose={() => setShowPreview(false)}
+        />
       )}
     </div>
   )

@@ -390,6 +390,8 @@ export const ConceptMapCanvas: React.FC<ConceptMapCanvasProps> = ({
       nodeCount={nodes.length}
       centralTheme={payload.central_theme}
       icon={Network}
+      payload={payload}
+      userVideo={userVideo}
       searchQuery={searchQuery}
       onSearchChange={setSearchQuery}
       typeFilter={activeTypeFilter}
@@ -397,6 +399,7 @@ export const ConceptMapCanvas: React.FC<ConceptMapCanvasProps> = ({
       availableTypes={availableTypes}
       minimapNodes={minimapNodes}
       onBackToOverview={() => setFocusedNodeId(null)}
+      initialZoom={0.82}
       className={className}
     >
       {({ flyTo, resetCamera, isFocused }) => {

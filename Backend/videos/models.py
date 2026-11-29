@@ -122,6 +122,16 @@ class UserVideo(models.Model):
         default=PreferredFormat.STANDARD,
         help_text="Preferred visualization/transformation format for this video project",
     )
+    is_public = models.BooleanField(
+        default=False,
+        help_text="Whether this video project canvas is publicly shareable via share_token",
+    )
+    share_token = models.UUIDField(
+        default=uuid.uuid4,
+        unique=True,
+        db_index=True,
+        help_text="Unique secret token for public read-only canvas access",
+    )
     saved_at = models.DateTimeField(auto_now_add=True)
     last_accessed_at = models.DateTimeField(null=True, blank=True)
 
@@ -139,6 +149,11 @@ class UserVideo(models.Model):
             # Pipeline self-heal: find stuck PENDING/PROCESSING jobs
             models.Index(fields=["processing_status"], name="idx_uv_processing_status"),
         ]
+
+    def save(self, *args, **kwargs):
+        if not self.share_token:
+            self.share_token = uuid.uuid4()
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.user.email} — {self.video.title}"

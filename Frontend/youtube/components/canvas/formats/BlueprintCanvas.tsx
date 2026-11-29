@@ -149,7 +149,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
     if (maxExpandedCards === 0) {
       return colTop + maxHeaderH + 40
     }
-    const estBodyH = Math.min(460, maxExpandedCards * 92 + (maxExpandedCards - 1) * 12 + 28)
+    const estBodyH = Math.min(600, maxExpandedCards * 134 + (maxExpandedCards - 1) * 12 + 28)
     return colTop + maxHeaderH + estBodyH + 40
   }, [phaseColumns])
 
@@ -174,10 +174,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
     if (prereqNodes.length > 0) {
       return prereqNodes.flatMap((n) => (n.sub_points && n.sub_points.length > 0 ? n.sub_points : [n.title]))
     }
-    return [
-      'Fundamental tools and setup required throughout execution',
-      'Environment configurations and baseline prerequisites identified from the video',
-    ]
+    return []
   }, [payload, nodes])
 
   // Minimap coordinate list
@@ -201,6 +198,8 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
       nodeCount={nodes.length}
       centralTheme={payload.central_theme}
       icon={Cpu}
+      payload={payload}
+      userVideo={userVideo}
       searchQuery={searchQuery}
       onSearchChange={setSearchQuery}
       typeFilter={activeTypeFilter}
@@ -208,6 +207,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
       availableTypes={availableTypes}
       minimapNodes={minimapNodes}
       onBackToOverview={() => setFocusedPhaseId(null)}
+      initialZoom={0.72}
       className={className}
     >
       {({ flyTo, resetCamera, isFocused }) => {
@@ -360,7 +360,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
 
                   {/* Child Step Cards inside Phase (White Matching Reference) */}
                   {isExp && (
-                    <div className="p-3.5 space-y-3 max-h-[460px] overflow-y-auto scrollbar-thin">
+                    <div className="p-3.5 space-y-3 max-h-[600px] overflow-y-auto scrollbar-thin">
                       {cNodes.map((node) => {
                         const isSelected = selectedNodeId === node.id
                         const isCompleted = completedNodeIds.has(node.id)
@@ -402,6 +402,17 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
                               {node.title}
                             </div>
 
+                            {node.summary && (
+                              <p
+                                className={cn(
+                                  'mt-1.5 text-xs leading-snug line-clamp-2 text-left',
+                                  isCompleted ? 'text-slate-400' : 'text-slate-500'
+                                )}
+                              >
+                                {node.summary}
+                              </p>
+                            )}
+
                             <div className="mt-1.5 text-xs text-slate-400 font-mono flex items-center justify-center gap-1">
                               <Clock className="w-3 h-3" />
                               <span>{formatTime(node.start_seconds)}</span>
@@ -417,32 +428,32 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
           </div>
 
           {/* ── Bottom Prerequisites & Tools Cross-Cutting Bar (Lavender Matching Reference) ── */}
-          <div
-            style={{
-              position: 'absolute',
-              left: phaseColumns.length > 0 ? phaseColumns[0].colX : -400,
-              top: prereqTop,
-              width:
-                phaseColumns.length > 0
-                  ? phaseColumns[phaseColumns.length - 1].colX +
-                    phaseColumns[phaseColumns.length - 1].colWidth -
-                    phaseColumns[0].colX
-                  : 800,
-            }}
-            className={cn(
-              'rounded-2xl border py-3 px-5 text-center shadow-xs transition-all duration-300 pointer-events-auto',
-              'bg-[#EEF0FF] border-[#C7D2FE] text-[#312E81]'
-            )}
-          >
-            <div className="flex items-center justify-center gap-2 font-bold text-sm text-[#312E81]">
-              <Wrench className="w-4 h-4 text-indigo-600" />
-              <span>Prerequisites and tools</span>
-            </div>
-            <div className="text-xs text-[#4338CA] mt-0.5">
-              Pulled from the whole video
-            </div>
+          {prerequisites.length > 0 && (
+            <div
+              style={{
+                position: 'absolute',
+                left: phaseColumns.length > 0 ? phaseColumns[0].colX : -400,
+                top: prereqTop,
+                width:
+                  phaseColumns.length > 0
+                    ? phaseColumns[phaseColumns.length - 1].colX +
+                      phaseColumns[phaseColumns.length - 1].colWidth -
+                      phaseColumns[0].colX
+                    : 800,
+              }}
+              className={cn(
+                'rounded-2xl border py-3 px-5 text-center shadow-xs transition-all duration-300 pointer-events-auto',
+                'bg-[#EEF0FF] border-[#C7D2FE] text-[#312E81]'
+              )}
+            >
+              <div className="flex items-center justify-center gap-2 font-bold text-sm text-[#312E81]">
+                <Wrench className="w-4 h-4 text-indigo-600" />
+                <span>Prerequisites and tools</span>
+              </div>
+              <div className="text-xs text-[#4338CA] mt-0.5">
+                Pulled from the whole video
+              </div>
 
-            {prerequisites.length > 0 && (
               <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
                 {prerequisites.map((req, rIdx) => (
                   <span
@@ -453,8 +464,8 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
                   </span>
                 ))}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )
     }}

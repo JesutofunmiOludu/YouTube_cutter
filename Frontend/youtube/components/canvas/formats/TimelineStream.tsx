@@ -1,37 +1,39 @@
 // ============================================================
-// VidMind AI — Timeline Stream Component (Redesigned)
+// VidMind AI — Timeline Stream Canvas Component (Dual-Mode Horizontal)
 // components/canvas/formats/TimelineStream.tsx
 //
-// Clean chronological milestone rail & scrubber:
-//   • Zoomable & pannable horizontal video axis (1x, 2x, 4x, 8x)
-//   • Overlapping dense nodes merge into expandable "+N" cluster badges
-//   • Node-type filter chips (Claims, Steps, Stats, Quotes, Warnings)
-//   • Full-duration minimap scrubber at the top
-//   • Light editorial aesthetic with crisp cards and clear timestamps
+// Horizontal dual-sided chronological stream matching reference design:
+//   • Dual-mode architecture:
+//       - Direct Mode (<= 10 nodes): Single horizontal segmented spine
+//         with alternating top/bottom mint cards and vertical stalks.
+//       - Hierarchical Mode (> 10 nodes): Macro timeline showing chapters
+//         along the video time axis. Clicking a chapter triggers smooth
+//         camera flight (flyTo) to reveal that chapter's child timeline.
+//   • Option B Card Content: Bold Title + 2-line truncated summary + timestamp.
+//   • CanvasShell integration: Pan, zoom, minimap, search, type filter chips.
+//   • "Back to Overview" and "Expand All" toolbar controls.
 // ============================================================
 
-import React, { useState, useMemo, useRef, useCallback } from 'react'
+import React, { useState, useMemo, useCallback } from 'react'
 import {
   Clock,
-  Play,
-  Sparkles,
-  ChevronRight,
-  ChevronDown,
-  Search,
-  Flag,
-  Calendar,
   Layers,
-  ArrowRight,
   Maximize2,
   Minimize2,
-  ZoomIn,
-  ZoomOut,
-  Sliders,
-  Tag,
+  ChevronRight,
+  ArrowLeft,
+  Sparkles,
 } from 'lucide-react'
 import { cn } from '@/utils/cn'
+import { CanvasShell } from '../CanvasShell'
 import { useGroupedNodes } from '@/hooks/useGroupedNodes'
-import type { KnowledgeFormatPayload, KnowledgeNode, KnowledgeNodeType, UserVideo } from '@/types'
+import type {
+  KnowledgeFormatPayload,
+  KnowledgeGroup,
+  KnowledgeNode,
+  KnowledgeNodeType,
+  UserVideo,
+} from '@/types'
 
 export interface TimelineStreamProps {
   payload: KnowledgeFormatPayload
@@ -48,6 +50,12 @@ function formatTime(seconds: number): string {
   return `${m}:${s < 10 ? '0' : ''}${s}`
 }
 
+function cleanGroupLabel(label: string): string {
+  return label
+    .replace(/^(branch|segment|part|chapter|section|pillar|cluster|phase|stage|domain|era)\s*\d+[:\-]?\s*/i, '')
+    .trim()
+}
+
 export const TimelineStream: React.FC<TimelineStreamProps> = ({
   payload,
   userVideo,
@@ -58,21 +66,7 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
   const [searchQuery, setSearchQuery] = useState('')
   const [activeTypeFilter, setActiveTypeFilter] = useState<string>('all')
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null)
-  const [timelineZoom, setTimelineZoom] = useState<number>(1)
-  const [expandedClusterKey, setExpandedClusterKey] = useState<string | null>(null)
-
-  const trackRef = useRef<HTMLDivElement>(null)
-
-  const {
-    groups,
-    isGrouped,
-    isExpanded,
-    toggleGroup,
-    expandAll,
-    collapseAll,
-    getNodesForGroup,
-    availableTypes,
-  } = useGroupedNodes(payload, true)
+  const [focusedGroupId, setFocusedGroupId] = useState<string | null>(null)
 
   const nodes = useMemo(() => {
     const list = payload?.nodes || []
@@ -84,8 +78,21 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
       return userVideo.video.duration_seconds
     }
     const lastNode = nodes[nodes.length - 1]
-    return lastNode ? Math.max(lastNode.end_seconds, 1) : 3600
+    return lastNode ? Math.max(lastNode.end_seconds, 1) : 2400
   }, [userVideo, nodes])
+
+  // Grouping hook (clusters into chapters/eras)
+  const {
+    groups,
+    isGrouped,
+    isExpanded,
+    toggleGroup,
+    expandOnly,
+    expandAll,
+    collapseAll,
+    getNodesForGroup,
+    availableTypes,
+  } = useGroupedNodes(payload, false)
 
   // Filter check
   const isMatch = useCallback(
@@ -106,390 +113,698 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
     [searchQuery, activeTypeFilter]
   )
 
-  const filteredNodes = useMemo(() => {
-    return nodes.filter(isMatch)
-  }, [nodes, isMatch])
+  // Determine if hierarchical mode is active (nodes > 10 and grouped)
+  const isHierarchical = useMemo(() => {
+    return nodes.length > 10 && isGrouped && groups.length > 1
+  }, [nodes.length, isGrouped, groups.length])
 
-  // ── Density Clustering for Overlapping Nodes ──
-  // Nodes closer than clusterThresholdSeconds merge into "+N" badge at low zoom
-  const clusteredNodes = useMemo(() => {
-    const thresholdSec = Math.max(15, 60 / timelineZoom)
-    const clusters: Array<{
-      key: string
-      start_seconds: number
-      end_seconds: number
-      nodes: KnowledgeNode[]
-    }> = []
+  // ── Layout Calculations ────────────────────────────────────
 
-    let currentCluster: KnowledgeNode[] = []
+  // Direct Mode Layout (nodes <= 10 or ungrouped)
+  const directLayout = useMemo(() => {
+    if (isHierarchical) return null
 
-    filteredNodes.forEach((node, idx) => {
-      if (currentCluster.length === 0) {
-        currentCluster.push(node)
-      } else {
-        const prev = currentCluster[currentCluster.length - 1]
-        if (node.start_seconds - prev.start_seconds < thresholdSec) {
-          currentCluster.push(node)
-        } else {
-          clusters.push({
-            key: `cluster-${currentCluster[0].id}`,
-            start_seconds: currentCluster[0].start_seconds,
-            end_seconds: currentCluster[currentCluster.length - 1].end_seconds,
-            nodes: currentCluster,
-          })
-          currentCluster = [node]
+    const matchedNodes = nodes.filter(isMatch)
+    const count = matchedNodes.length
+    const barWidth = Math.max(1000, count * 220)
+    const spineY = 0
+    const cardWidth = 220
+    const cardHeight = 120
+    const stalkLength = 90
+
+    // Position each node along the horizontal bar
+    const nodeItems = matchedNodes.map((node, idx) => {
+      const isTop = idx % 2 === 0
+      const pct = totalDuration > 0 ? node.start_seconds / totalDuration : idx / Math.max(count - 1, 1)
+      const rawX = -barWidth / 2 + 70 + pct * (barWidth - 140)
+
+      // Card bounding box
+      const cardY = isTop ? spineY - stalkLength - cardHeight / 2 : spineY + stalkLength + cardHeight / 2
+      const stalkY1 = spineY
+      const stalkY2 = isTop ? cardY + cardHeight / 2 : cardY - cardHeight / 2
+
+      return {
+        node,
+        x: rawX,
+        y: cardY,
+        cardWidth,
+        cardHeight,
+        isTop,
+        stalkY1,
+        stalkY2,
+      }
+    })
+
+    // Enforce minimum horizontal separation between cards on the same side
+    for (let i = 0; i < nodeItems.length; i++) {
+      for (let j = i + 1; j < nodeItems.length; j++) {
+        if (nodeItems[i].isTop === nodeItems[j].isTop) {
+          const diff = nodeItems[j].x - nodeItems[i].x
+          if (diff < 230) {
+            nodeItems[j].x = nodeItems[i].x + 230
+          }
         }
       }
-    })
-
-    if (currentCluster.length > 0) {
-      clusters.push({
-        key: `cluster-${currentCluster[0].id}`,
-        start_seconds: currentCluster[0].start_seconds,
-        end_seconds: currentCluster[currentCluster.length - 1].end_seconds,
-        nodes: currentCluster,
-      })
     }
 
-    return clusters
-  }, [filteredNodes, timelineZoom])
+    return {
+      barWidth,
+      spineY,
+      nodeItems,
+    }
+  }, [isHierarchical, nodes, isMatch, totalDuration])
 
-  // Grouped eras with computed time spans
-  const eraData = useMemo(() => {
-    if (!isGrouped) return []
-    return groups.map((grp) => {
-      const cNodes = getNodesForGroup(grp.id)
-        .filter(isMatch)
-        .sort((a, b) => a.start_seconds - b.start_seconds)
-      const start = cNodes.length > 0 ? cNodes[0].start_seconds : 0
-      const end = cNodes.length > 0 ? cNodes[cNodes.length - 1].end_seconds : 0
+  // Hierarchical Mode Layout (nodes > 10)
+  const hierarchicalLayout = useMemo(() => {
+    if (!isHierarchical) return null
+
+    const barWidth = Math.max(1200, groups.length * 300)
+    const spineY = -120
+    const groupCardW = 260
+    const groupCardH = 110
+    const stalkLength = 80
+
+    // Computed chapter groups along the macro axis
+    const groupItems = groups.map((grp, idx) => {
+      const cNodes = getNodesForGroup(grp.id).filter(isMatch)
+      const allGroupNodes = getNodesForGroup(grp.id)
+      const startSec = allGroupNodes.length > 0 ? allGroupNodes[0].start_seconds : 0
+      const endSec = allGroupNodes.length > 0 ? allGroupNodes[allGroupNodes.length - 1].end_seconds : 0
+
+      // Proportional or even distribution along macro axis
+      const pct =
+        totalDuration > 0
+          ? (startSec + (endSec - startSec) / 2) / totalDuration
+          : idx / Math.max(groups.length - 1, 1)
+      const x = -barWidth / 2 + 100 + pct * (barWidth - 200)
+
+      const isTop = idx % 2 === 0
+      const cardY = isTop ? spineY - stalkLength - groupCardH / 2 : spineY + stalkLength + groupCardH / 2
+      const stalkY1 = spineY
+      const stalkY2 = isTop ? cardY + groupCardH / 2 : cardY - groupCardH / 2
+
+      // Child timeline layout for this group
+      const childCount = cNodes.length
+      const childBarWidth = Math.max(760, childCount * 220)
+      const childSpineY = 280
+      const childCardW = 210
+      const childCardH = 124
+      const childStalkLen = 75
+
+      const childItems = cNodes.map((cNode, cIdx) => {
+        const cIsTop = cIdx % 2 === 0
+        const cSpan = Math.max(endSec - startSec, 1)
+        const cPct = cSpan > 0 ? (cNode.start_seconds - startSec) / cSpan : cIdx / Math.max(childCount - 1, 1)
+        const cRawX = x - childBarWidth / 2 + 50 + cPct * (childBarWidth - 100)
+
+        const cCardY = cIsTop
+          ? childSpineY - childStalkLen - childCardH / 2
+          : childSpineY + childStalkLen + childCardH / 2
+        const cStalkY1 = childSpineY
+        const cStalkY2 = cIsTop ? cCardY + childCardH / 2 : cCardY - childCardH / 2
+
+        return {
+          node: cNode,
+          x: cRawX,
+          y: cCardY,
+          cardWidth: childCardW,
+          cardHeight: childCardH,
+          isTop: cIsTop,
+          stalkY1: cStalkY1,
+          stalkY2: cStalkY2,
+        }
+      })
+
+      // Push overlapping child cards apart
+      for (let i = 0; i < childItems.length; i++) {
+        for (let j = i + 1; j < childItems.length; j++) {
+          if (childItems[i].isTop === childItems[j].isTop) {
+            const diff = childItems[j].x - childItems[i].x
+            if (diff < 220) {
+              childItems[j].x = childItems[i].x + 220
+            }
+          }
+        }
+      }
+
       return {
         group: grp,
+        startSec,
+        endSec,
+        x,
+        y: cardY,
+        cardWidth: groupCardW,
+        cardHeight: groupCardH,
+        isTop,
+        stalkY1,
+        stalkY2,
         nodes: cNodes,
-        start,
-        end,
-        duration: Math.max(end - start, 1),
+        childBarWidth,
+        childSpineY,
+        childItems,
       }
     })
-  }, [isGrouped, groups, getNodesForGroup, isMatch])
+
+    // Separate overlapping macro group cards
+    for (let i = 0; i < groupItems.length; i++) {
+      for (let j = i + 1; j < groupItems.length; j++) {
+        if (groupItems[i].isTop === groupItems[j].isTop) {
+          const diff = groupItems[j].x - groupItems[i].x
+          if (diff < 270) {
+            groupItems[j].x = groupItems[i].x + 270
+          }
+        }
+      }
+    }
+
+    return {
+      barWidth,
+      spineY,
+      groupItems,
+    }
+  }, [isHierarchical, groups, getNodesForGroup, isMatch, totalDuration])
+
+  // Minimap nodes
+  const minimapNodes = useMemo(() => {
+    if (directLayout) {
+      return directLayout.nodeItems.map(({ node, x, y }) => ({
+        id: node.id,
+        x,
+        y,
+        color: '#0D9488',
+      }))
+    }
+    if (hierarchicalLayout) {
+      const list: Array<{ id: string; x: number; y: number; color: string }> = []
+      hierarchicalLayout.groupItems.forEach((g) => {
+        const isDimmed = focusedGroupId !== null && focusedGroupId !== g.group.id
+        list.push({
+          id: g.group.id,
+          x: g.x,
+          y: g.y,
+          color: isDimmed ? '#CBD5E1' : '#4F46E5',
+        })
+        if (isExpanded(g.group.id)) {
+          g.childItems.forEach((c) => {
+            list.push({ id: c.node.id, x: c.x, y: c.y, color: '#0D9488' })
+          })
+        }
+      })
+      return list
+    }
+    return []
+  }, [directLayout, hierarchicalLayout, isExpanded, focusedGroupId])
 
   return (
-    <div
-      className={cn(
-        'w-full h-full overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 text-slate-800 bg-[#FBFBFD]',
-        className
-      )}
-      style={{
-        backgroundImage: 'radial-gradient(circle, #E2E8F0 1.2px, transparent 1.2px)',
-        backgroundSize: '24px 24px',
+    <CanvasShell
+      formatName="Timeline"
+      formatDescription="Horizontal dual-sided chronological stream and chapter progression"
+      accentColor="#0D9488"
+      accentGlow="rgba(13, 148, 136, 0.25)"
+      nodeCount={nodes.length}
+      centralTheme={payload.central_theme}
+      icon={Clock}
+      payload={payload}
+      userVideo={userVideo}
+      searchQuery={searchQuery}
+      onSearchChange={setSearchQuery}
+      typeFilter={activeTypeFilter}
+      onTypeFilterChange={setActiveTypeFilter}
+      availableTypes={availableTypes}
+      minimapNodes={minimapNodes}
+      onBackToOverview={() => {
+        setFocusedGroupId(null)
+        collapseAll()
       }}
+      initialZoom={0.75}
+      className={className}
     >
-      <div className="max-w-5xl mx-auto space-y-6 pb-20">
-        {/* ── Top Minimap Timeline Scrubber Bar ── */}
-        <div className="rounded-2xl p-5 bg-white border border-slate-200 shadow-sm space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 border border-indigo-100 flex items-center justify-center">
-                <Clock className="w-4 h-4" />
-              </div>
-              <div>
-                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                  <span>Chronological Video Track</span>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
-                    Total: {formatTime(totalDuration)}
-                  </span>
-                </h2>
-                <p className="text-[11px] text-slate-500">
-                  {filteredNodes.length} milestones across video progression
-                </p>
-              </div>
-            </div>
+      {({ flyTo, resetCamera, isFocused }) => {
+        // Handle chapter group click: smooth camera flight + reveal child timeline
+        const handleGroupClick = (groupId: string, targetX: number, targetY: number) => {
+          if (focusedGroupId === groupId) {
+            // Already focused: reset back to overview
+            resetCamera()
+            setFocusedGroupId(null)
+            collapseAll()
+          } else {
+            setFocusedGroupId(groupId)
+            expandOnly(groupId)
+            // Fly camera to center the chapter and its expanded child timeline (y = 120)
+            flyTo(targetX, targetY + 160, 0.85)
+          }
+        }
 
-            {/* Controls: Zoom & Search */}
-            <div className="flex items-center gap-2">
-              <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => setTimelineZoom((z) => Math.max(0.5, z - 0.5))}
-                  className="p-1 rounded text-slate-600 hover:text-slate-950 hover:bg-white transition-all"
-                  title="Zoom Out Track"
-                >
-                  <ZoomOut className="w-3.5 h-3.5" />
-                </button>
-                <span className="text-[10px] font-mono px-1.5 text-slate-700 font-semibold">
-                  {timelineZoom}x
+        return (
+          <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-0 h-0">
+            {/* ── Top Floating Toolbar (Hierarchical Mode) ── */}
+            {isHierarchical && hierarchicalLayout && (
+              <div className="absolute -top-[380px] left-0 -translate-x-1/2 z-30 flex items-center gap-2 bg-white/95 border border-slate-200/90 backdrop-blur-md px-4 py-1.5 rounded-full shadow-lg shadow-slate-900/5 whitespace-nowrap w-max shrink-0">
+                <span className="text-[11px] font-semibold text-slate-700 flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-teal-600" />
+                  {groups.length} Chapters ({nodes.length} Milestones)
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setTimelineZoom((z) => Math.min(4, z + 0.5))}
-                  className="p-1 rounded text-slate-600 hover:text-slate-950 hover:bg-white transition-all"
-                  title="Zoom In Track"
-                >
-                  <ZoomIn className="w-3.5 h-3.5" />
-                </button>
-              </div>
 
-              <div className="relative w-44">
-                <Search className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Filter milestones..."
-                  className="w-full pl-7 pr-2.5 py-1 text-xs rounded-lg bg-slate-50 border border-slate-200 text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                />
-              </div>
-            </div>
-          </div>
+                <div className="w-[1px] h-3 bg-slate-200 mx-1" />
 
-          {/* Type Filter Chips */}
-          {availableTypes.length > 0 && (
-            <div className="flex items-center gap-1.5 pt-1 overflow-x-auto scrollbar-none">
-              <button
-                type="button"
-                onClick={() => setActiveTypeFilter('all')}
-                className={cn(
-                  'text-[10px] px-2.5 py-1 rounded-full border transition-all font-medium',
-                  activeTypeFilter === 'all'
-                    ? 'bg-indigo-50 border-indigo-300 text-indigo-700 shadow-xs'
-                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                )}
-              >
-                All Moments ({nodes.length})
-              </button>
-              {availableTypes.map((type) => (
-                <button
-                  key={type}
-                  type="button"
-                  onClick={() => setActiveTypeFilter(type)}
-                  className={cn(
-                    'text-[10px] px-2.5 py-1 rounded-full border capitalize transition-all font-medium',
-                    activeTypeFilter === type
-                      ? 'bg-indigo-50 border-indigo-300 text-indigo-700 shadow-xs'
-                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                  )}
-                >
-                  {type}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Minimap Proportional Track */}
-          <div className="space-y-1.5 pt-2">
-            <div className="relative h-4 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
-              {filteredNodes.map((n) => {
-                const pct = Math.min(100, Math.max(0, (n.start_seconds / totalDuration) * 100))
-                const isSelected = selectedNodeId === n.id
-                return (
+                {focusedGroupId ? (
                   <button
-                    key={`mini-dot-${n.id}`}
                     type="button"
-                    onClick={() => onSelectNode(n)}
-                    title={`[${formatTime(n.start_seconds)}] ${n.title}`}
-                    className={cn(
-                      'absolute top-0 bottom-0 w-2 -translate-x-1/2 transition-all cursor-pointer',
-                      isSelected ? 'bg-indigo-600 z-10 scale-125' : 'bg-indigo-400/70 hover:bg-indigo-600'
-                    )}
-                    style={{ left: `${pct}%` }}
-                  />
-                )
-              })}
-            </div>
-            <div className="flex justify-between text-[10px] font-mono text-slate-400">
-              <span>00:00</span>
-              <span>{formatTime(totalDuration / 2)}</span>
-              <span>{formatTime(totalDuration)}</span>
-            </div>
-          </div>
-        </div>
-
-        {/* ── Chronological Eras & Sequential Stream ── */}
-        {isGrouped ? (
-          <div className="space-y-8">
-            {eraData.map(({ group, nodes: eraNodes, start, end }) => {
-              const exp = isExpanded(group.id)
-              return (
-                <div key={`era-${group.id}`} className="space-y-4">
-                  {/* Era Header Banner */}
-                  <div
-                    onClick={() => toggleGroup(group.id)}
-                    className="flex items-center justify-between p-3.5 rounded-xl bg-white border border-slate-200 shadow-xs cursor-pointer hover:border-slate-300 transition-all select-none"
+                    onClick={() => {
+                      resetCamera()
+                      setFocusedGroupId(null)
+                      collapseAll()
+                    }}
+                    className="text-[11px] text-teal-700 hover:text-teal-900 px-2 py-0.5 rounded hover:bg-teal-50 flex items-center gap-1 font-semibold transition-colors"
                   >
-                    <div className="flex items-center gap-3">
-                      <div className="w-7 h-7 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-600 flex items-center justify-center font-bold text-xs">
-                        {group.order}
-                      </div>
-                      <div>
-                        <h3 className="text-sm font-bold text-slate-800">
-                          {group.label.replace(/^Era \d+:?\s*/i, '').replace(/^Chapter \d+:?\s*/i, '')}
-                        </h3>
-                        <div className="text-[11px] text-slate-500 font-mono">
-                          {formatTime(start)} → {formatTime(end)} ({eraNodes.length} events)
-                        </div>
-                      </div>
-                    </div>
-                    {exp ? (
-                      <ChevronDown className="w-4 h-4 text-slate-400" />
-                    ) : (
-                      <ChevronRight className="w-4 h-4 text-slate-400" />
-                    )}
+                    <ArrowLeft className="w-3 h-3 text-teal-600" />
+                    Back to All Chapters
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={expandAll}
+                      className="text-[10px] text-slate-600 hover:text-slate-900 px-2 py-0.5 rounded hover:bg-slate-100 flex items-center gap-1 transition-colors"
+                      title="Expand All Chapters"
+                    >
+                      <Maximize2 className="w-3 h-3 text-slate-400" />
+                      Expand All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        collapseAll()
+                        resetCamera()
+                        setFocusedGroupId(null)
+                      }}
+                      className="text-[10px] text-slate-600 hover:text-slate-900 px-2 py-0.5 rounded hover:bg-slate-100 flex items-center gap-1 transition-colors"
+                      title="Collapse to Overview"
+                    >
+                      <Minimize2 className="w-3 h-3 text-slate-400" />
+                      Overview
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* ══════════════════════════════════════════════════════════ */}
+            {/* DIRECT MODE (<= 10 Nodes)                                 */}
+            {/* ══════════════════════════════════════════════════════════ */}
+            {directLayout && (
+              <>
+                {/* SVG Layer for Vertical Connector Stalks */}
+                <svg
+                  className="pointer-events-none absolute z-0 max-w-none max-h-none"
+                  style={{
+                    left: -2500,
+                    top: -2500,
+                    width: 5000,
+                    height: 5000,
+                    overflow: 'visible',
+                  }}
+                  viewBox="-2500 -2500 5000 5000"
+                >
+                  {directLayout.nodeItems.map(({ node, x, stalkY1, stalkY2 }) => (
+                    <g key={`stalk-${node.id}`}>
+                      {/* Vertical line connecting card to spine */}
+                      <line
+                        x1={x}
+                        y1={stalkY1}
+                        x2={x}
+                        y2={stalkY2}
+                        stroke="#94A3B8"
+                        strokeWidth={1.5}
+                      />
+                      {/* Anchor dot on spine */}
+                      <circle
+                        cx={x}
+                        cy={stalkY1}
+                        r={4}
+                        fill="#0D9488"
+                        stroke="#FFFFFF"
+                        strokeWidth={2}
+                      />
+                    </g>
+                  ))}
+                </svg>
+
+                {/* Central Horizontal Spine (Lavender Segmented Bar) */}
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: -directLayout.barWidth / 2,
+                    top: directLayout.spineY - 20,
+                    width: directLayout.barWidth,
+                    height: 40,
+                  }}
+                  className="rounded-2xl border bg-[#EEF0FF] border-[#C7D2FE] flex items-center justify-between px-6 shadow-xs select-none z-10"
+                >
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#312E81]">
+                    <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Video Timeline</span>
                   </div>
 
-                  {/* Era Milestones Stream */}
-                  {exp && (
-                    <div className="relative pl-6 sm:pl-8 space-y-4 border-l-2 border-indigo-100 ml-3">
-                      {eraNodes.map((node) => {
+                  {/* Chapter segment divisions if available */}
+                  {groups.length > 1 && (
+                    <div className="flex items-center gap-6 text-[11px] font-medium text-[#4338CA]">
+                      {groups.map((grp) => (
+                        <span key={grp.id}>{cleanGroupLabel(grp.label)}</span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="text-[11px] font-mono text-slate-500 font-medium">
+                    Total: {formatTime(totalDuration)}
+                  </div>
+                </div>
+
+                {/* Extremity Timestamps below the spine */}
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: -directLayout.barWidth / 2,
+                    top: directLayout.spineY + 26,
+                  }}
+                  className="text-xs font-mono text-slate-500 font-semibold"
+                >
+                  0:00
+                </div>
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: directLayout.barWidth / 2 - 36,
+                    top: directLayout.spineY + 26,
+                  }}
+                  className="text-xs font-mono text-slate-500 font-semibold"
+                >
+                  {formatTime(totalDuration)}
+                </div>
+
+                {/* Milestone Cards (Option B: Title + Summary + Timestamp) */}
+                {directLayout.nodeItems.map(({ node, x, y, cardWidth }) => {
+                  const isSelected = selectedNodeId === node.id
+                  const isHovered = hoveredNodeId === node.id
+
+                  return (
+                    <div
+                      key={`card-${node.id}`}
+                      style={{
+                        position: 'absolute',
+                        left: x - cardWidth / 2,
+                        top: y - 56,
+                        width: cardWidth,
+                      }}
+                      onMouseEnter={() => setHoveredNodeId(node.id)}
+                      onMouseLeave={() => setHoveredNodeId(null)}
+                      onClick={() => onSelectNode(node)}
+                      className={cn(
+                        'rounded-2xl border-2 p-3 text-center cursor-pointer transition-all duration-200 select-none shadow-xs z-20',
+                        'bg-[#E6F5F0] border-[#0D9488] text-[#064E3B] hover:shadow-md hover:scale-[1.02]',
+                        isSelected && 'ring-4 ring-teal-500/30 scale-105 shadow-md',
+                        isHovered && 'border-teal-700'
+                      )}
+                    >
+                      {/* Title */}
+                      <div className="text-xs font-bold leading-snug line-clamp-2">
+                        {node.title}
+                      </div>
+
+                      {/* Summary (Option B) */}
+                      {node.summary && (
+                        <p className="mt-1 text-[11px] text-[#065F46]/85 line-clamp-2 leading-tight text-center">
+                          {node.summary}
+                        </p>
+                      )}
+
+                      {/* Timestamp */}
+                      <div className="mt-1.5 text-[11px] font-mono font-semibold text-[#047857] flex items-center justify-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        <span>{formatTime(node.start_seconds)}</span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </>
+            )}
+
+            {/* ══════════════════════════════════════════════════════════ */}
+            {/* HIERARCHICAL MODE (> 10 Nodes)                             */}
+            {/* ══════════════════════════════════════════════════════════ */}
+            {hierarchicalLayout && (
+              <>
+                {/* SVG Layer for Macro Spine Stalks */}
+                <svg
+                  className="pointer-events-none absolute z-0 max-w-none max-h-none"
+                  style={{
+                    left: -2500,
+                    top: -2500,
+                    width: 5000,
+                    height: 5000,
+                    overflow: 'visible',
+                  }}
+                  viewBox="-2500 -2500 5000 5000"
+                >
+                  {hierarchicalLayout.groupItems.map(({ group, x, stalkY1, stalkY2 }) => {
+                    const isDimmed = focusedGroupId !== null && focusedGroupId !== group.id
+                    return (
+                      <g
+                        key={`macro-stalk-${group.id}`}
+                        className={cn('transition-opacity duration-300', isDimmed ? 'opacity-25' : 'opacity-100')}
+                      >
+                        <line
+                          x1={x}
+                          y1={stalkY1}
+                          x2={x}
+                          y2={stalkY2}
+                          stroke="#94A3B8"
+                          strokeWidth={2}
+                        />
+                        <circle
+                          cx={x}
+                          cy={stalkY1}
+                          r={4.5}
+                          fill="#4F46E5"
+                          stroke="#FFFFFF"
+                          strokeWidth={2}
+                        />
+                      </g>
+                    )
+                  })}
+
+                  {/* Child Timeline SVG Stalks for Expanded Groups */}
+                  {hierarchicalLayout.groupItems.map((g) => {
+                    if (!isExpanded(g.group.id)) return null
+                    return (
+                      <g key={`child-stalks-${g.group.id}`}>
+                        {/* Connecting stalk from macro group card to child timeline */}
+                        <line
+                          x1={g.x}
+                          y1={g.y + g.cardHeight / 2}
+                          x2={g.x}
+                          y2={g.childSpineY - 18}
+                          stroke="#6366F1"
+                          strokeWidth={2}
+                          strokeDasharray="4 4"
+                        />
+
+                        {/* Child node stalks */}
+                        {g.childItems.map(({ node, x, stalkY1, stalkY2 }) => (
+                          <g key={`c-stalk-${node.id}`}>
+                            <line
+                              x1={x}
+                              y1={stalkY1}
+                              x2={x}
+                              y2={stalkY2}
+                              stroke="#94A3B8"
+                              strokeWidth={1.5}
+                            />
+                            <circle
+                              cx={x}
+                              cy={stalkY1}
+                              r={3.5}
+                              fill="#0D9488"
+                              stroke="#FFFFFF"
+                              strokeWidth={2}
+                            />
+                          </g>
+                        ))}
+                      </g>
+                    )
+                  })}
+                </svg>
+
+                {/* Macro Horizontal Spine (Lavender Bar) */}
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: -hierarchicalLayout.barWidth / 2,
+                    top: hierarchicalLayout.spineY - 20,
+                    width: hierarchicalLayout.barWidth,
+                    height: 40,
+                  }}
+                  className="rounded-2xl border bg-[#EEF0FF] border-[#C7D2FE] flex items-center justify-between px-6 shadow-xs select-none z-10"
+                >
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#312E81]">
+                    <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Video Chapter Timeline</span>
+                  </div>
+
+                  <div className="text-[11px] font-mono text-[#4338CA] font-medium">
+                    Total Duration: {formatTime(totalDuration)}
+                  </div>
+                </div>
+
+                {/* Extremity Timestamps */}
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: -hierarchicalLayout.barWidth / 2,
+                    top: hierarchicalLayout.spineY + 26,
+                  }}
+                  className="text-xs font-mono text-slate-500 font-semibold"
+                >
+                  0:00
+                </div>
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: hierarchicalLayout.barWidth / 2 - 36,
+                    top: hierarchicalLayout.spineY + 26,
+                  }}
+                  className="text-xs font-mono text-slate-500 font-semibold"
+                >
+                  {formatTime(totalDuration)}
+                </div>
+
+                {/* Chapter Group Cards along the Macro Axis */}
+                {hierarchicalLayout.groupItems.map((g) => {
+                  const isExp = isExpanded(g.group.id)
+                  const isFocusedGroup = focusedGroupId === g.group.id
+                  const isDimmed = focusedGroupId !== null && !isFocusedGroup
+
+                  return (
+                    <div
+                      key={`grp-card-${g.group.id}`}
+                      style={{
+                        position: 'absolute',
+                        left: g.x - g.cardWidth / 2,
+                        top: g.y - g.cardHeight / 2,
+                        width: g.cardWidth,
+                      }}
+                      onClick={() => handleGroupClick(g.group.id, g.x, g.y)}
+                      className={cn(
+                        'rounded-2xl border-2 p-3 text-center cursor-pointer transition-all duration-300 select-none shadow-xs z-20',
+                        isFocusedGroup
+                          ? 'bg-[#EEF0FF] border-[#4F46E5] ring-4 ring-indigo-500/25 shadow-md scale-105 opacity-100'
+                          : isDimmed
+                          ? 'bg-white border-[#E2E8F0] opacity-30 hover:opacity-85 hover:border-indigo-300 scale-95'
+                          : 'bg-white border-[#C7D2FE] hover:border-indigo-400 hover:shadow-md hover:scale-[1.02] opacity-100'
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[10px] font-mono font-semibold text-indigo-600 mb-1">
+                        <span>Chapter {g.group.order}</span>
+                        <span>
+                          {formatTime(g.startSec)} → {formatTime(g.endSec)}
+                        </span>
+                      </div>
+
+                      <div className="text-xs font-bold text-slate-800 line-clamp-1">
+                        {cleanGroupLabel(g.group.label)}
+                      </div>
+
+                      <div className="mt-1.5 flex items-center justify-center gap-1.5 text-[10px] text-indigo-600 font-semibold">
+                        <Layers className="w-3 h-3" />
+                        <span>{g.nodes.length} milestones</span>
+                        <ChevronRight
+                          className={cn(
+                            'w-3 h-3 transition-transform',
+                            isExp && 'rotate-90 text-indigo-700'
+                          )}
+                        />
+                      </div>
+                    </div>
+                  )
+                })}
+
+                {/* Expanded Child Timelines */}
+                {hierarchicalLayout.groupItems.map((g) => {
+                  if (!isExpanded(g.group.id)) return null
+
+                  return (
+                    <React.Fragment key={`child-timeline-${g.group.id}`}>
+                      {/* Child Spine */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          left: g.x - g.childBarWidth / 2,
+                          top: g.childSpineY - 18,
+                          width: g.childBarWidth,
+                          height: 36,
+                        }}
+                        className="rounded-xl border bg-[#F0FDF4] border-[#86EFAC] flex items-center justify-between px-5 shadow-xs select-none z-10"
+                      >
+                        <div className="flex items-center gap-1.5 text-[11px] font-bold text-teal-900">
+                          <Clock className="w-3.5 h-3.5 text-teal-600" />
+                          <span>
+                            {cleanGroupLabel(g.group.label)} ({g.nodes.length} Milestones)
+                          </span>
+                        </div>
+                        <div className="text-[10px] font-mono text-teal-800 font-semibold">
+                          {formatTime(g.startSec)} – {formatTime(g.endSec)}
+                        </div>
+                      </div>
+
+                      {/* Child Milestone Cards (Option B) */}
+                      {g.childItems.map(({ node, x, y, cardWidth }) => {
                         const isSelected = selectedNodeId === node.id
+                        const isHovered = hoveredNodeId === node.id
 
                         return (
                           <div
-                            key={`milestone-${node.id}`}
+                            key={`c-card-${node.id}`}
+                            style={{
+                              position: 'absolute',
+                              left: x - cardWidth / 2,
+                              top: y - 56,
+                              width: cardWidth,
+                            }}
+                            onMouseEnter={() => setHoveredNodeId(node.id)}
+                            onMouseLeave={() => setHoveredNodeId(null)}
                             onClick={() => onSelectNode(node)}
                             className={cn(
-                              'relative p-4 rounded-xl border bg-white shadow-xs hover:shadow-md cursor-pointer transition-all duration-200',
-                              isSelected
-                                ? 'border-indigo-600 ring-2 ring-indigo-500/20 shadow-md'
-                                : 'border-slate-200 hover:border-slate-300'
+                              'rounded-2xl border-2 p-3 text-center cursor-pointer transition-all duration-200 select-none shadow-xs z-20',
+                              'bg-[#E6F5F0] border-[#0D9488] text-[#064E3B] hover:shadow-md hover:scale-[1.02]',
+                              isSelected && 'ring-4 ring-teal-500/30 scale-105 shadow-md',
+                              isHovered && 'border-teal-700'
                             )}
                           >
-                            {/* Pin dot on vertical line */}
-                            <div className="absolute -left-[31px] sm:-left-[39px] top-5 w-3 h-3 rounded-full bg-indigo-500 border-2 border-white shadow-xs" />
+                            <div className="text-xs font-bold leading-snug line-clamp-2">
+                              {node.title}
+                            </div>
 
-                            <div className="flex items-start justify-between gap-3">
-                              <div>
-                                <div className="flex items-center gap-2">
-                                  <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-100">
-                                    {formatTime(node.start_seconds)}
-                                  </span>
-                                  {node.node_type && (
-                                    <span className="text-[10px] px-2 py-0.5 rounded-full capitalize bg-slate-100 text-slate-600 font-medium">
-                                      {node.node_type}
-                                    </span>
-                                  )}
-                                </div>
-                                <h4 className="mt-1.5 text-sm font-semibold text-slate-800">
-                                  {node.title}
-                                </h4>
-                                <p className="mt-1 text-xs text-slate-500 leading-relaxed">
-                                  {node.summary}
-                                </p>
-                              </div>
-                              <button
-                                type="button"
-                                className="shrink-0 p-2 rounded-lg bg-slate-50 hover:bg-indigo-50 text-slate-400 hover:text-indigo-600 transition-colors"
-                                title="Play segment"
-                              >
-                                <Play className="w-3.5 h-3.5 fill-current" />
-                              </button>
+                            {node.summary && (
+                              <p className="mt-1 text-[11px] text-[#065F46]/85 line-clamp-2 leading-tight text-center">
+                                {node.summary}
+                              </p>
+                            )}
+
+                            <div className="mt-1.5 text-[11px] font-mono font-semibold text-[#047857] flex items-center justify-center gap-1">
+                              <Clock className="w-3 h-3" />
+                              <span>{formatTime(node.start_seconds)}</span>
                             </div>
                           </div>
                         )
                       })}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
+                    </React.Fragment>
+                  )
+                })}
+              </>
+            )}
           </div>
-        ) : (
-          /* Flat Milestone Stream with Density Clustering */
-          <div className="relative pl-6 sm:pl-8 space-y-4 border-l-2 border-indigo-100 ml-3">
-            {clusteredNodes.map((cluster) => {
-              if (cluster.nodes.length > 1) {
-                const isExpanded = expandedClusterKey === cluster.key
-                return (
-                  <div key={cluster.key} className="space-y-3">
-                    {/* Clustered "+N Moments" Badge */}
-                    <div
-                      onClick={() => setExpandedClusterKey((prev) => (prev === cluster.key ? null : cluster.key))}
-                      className="relative flex items-center justify-between p-3 rounded-xl bg-indigo-50 border border-indigo-200 shadow-xs cursor-pointer hover:bg-indigo-100/70 transition-all select-none"
-                    >
-                      <div className="absolute -left-[31px] sm:-left-[39px] top-4 w-3.5 h-3.5 rounded-full bg-indigo-600 border-2 border-white shadow-xs" />
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-indigo-700">
-                          +{cluster.nodes.length} dense moments
-                        </span>
-                        <span className="text-[11px] font-mono text-indigo-600">
-                          [{formatTime(cluster.start_seconds)} – {formatTime(cluster.end_seconds)}]
-                        </span>
-                      </div>
-                      <span className="text-[11px] text-indigo-600 font-medium">
-                        {isExpanded ? 'Collapse' : 'Expand'}
-                      </span>
-                    </div>
-
-                    {/* Expanded cluster items */}
-                    {isExpanded &&
-                      cluster.nodes.map((node) => (
-                        <div
-                          key={`clustered-node-${node.id}`}
-                          onClick={() => onSelectNode(node)}
-                          className="p-4 rounded-xl border border-slate-200 bg-white shadow-xs hover:shadow-md cursor-pointer transition-all"
-                        >
-                          <div className="flex items-center gap-2">
-                            <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700">
-                              {formatTime(node.start_seconds)}
-                            </span>
-                            <h4 className="text-sm font-semibold text-slate-800">{node.title}</h4>
-                          </div>
-                          <p className="mt-1 text-xs text-slate-500">{node.summary}</p>
-                        </div>
-                      ))}
-                  </div>
-                )
-              }
-
-              const singleNode = cluster.nodes[0]
-              const isSelected = selectedNodeId === singleNode.id
-
-              return (
-                <div
-                  key={`flat-milestone-${singleNode.id}`}
-                  onClick={() => onSelectNode(singleNode)}
-                  className={cn(
-                    'relative p-4 rounded-xl border bg-white shadow-xs hover:shadow-md cursor-pointer transition-all',
-                    isSelected
-                      ? 'border-indigo-600 ring-2 ring-indigo-500/20 shadow-md'
-                      : 'border-slate-200 hover:border-slate-300'
-                  )}
-                >
-                  <div className="absolute -left-[31px] sm:-left-[39px] top-5 w-3 h-3 rounded-full bg-indigo-500 border-2 border-white shadow-xs" />
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-100">
-                          {formatTime(singleNode.start_seconds)}
-                        </span>
-                        {singleNode.node_type && (
-                          <span className="text-[10px] px-2 py-0.5 rounded-full capitalize bg-slate-100 text-slate-600 font-medium">
-                            {singleNode.node_type}
-                          </span>
-                        )}
-                      </div>
-                      <h4 className="mt-1.5 text-sm font-semibold text-slate-800">
-                        {singleNode.title}
-                      </h4>
-                      <p className="mt-1 text-xs text-slate-500 leading-relaxed">
-                        {singleNode.summary}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      className="shrink-0 p-2 rounded-lg bg-slate-50 hover:bg-indigo-50 text-slate-400 hover:text-indigo-600 transition-colors"
-                      title="Play segment"
-                    >
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                    </button>
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        )}
-      </div>
-    </div>
+        )
+      }}
+    </CanvasShell>
   )
 }
-
-export default TimelineStream

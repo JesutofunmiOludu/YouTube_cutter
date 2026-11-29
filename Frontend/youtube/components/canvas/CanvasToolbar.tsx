@@ -9,7 +9,7 @@
 //   • Keyboard shortcut hints popover
 // ============================================================
 
-import React, { useState } from 'react'
+import React, { useState, useRef, useEffect } from 'react'
 import {
   ZoomIn,
   ZoomOut,
@@ -17,7 +17,9 @@ import {
   Maximize2,
   Minimize2,
   Keyboard,
-  HelpCircle,
+  Download,
+  FileImage,
+  FileText,
 } from 'lucide-react'
 import { cn } from '@/utils/cn'
 
@@ -33,6 +35,8 @@ export interface CanvasToolbarProps {
   isMinimapOpen?: boolean
   onToggleMinimap?: () => void
   theme?: 'light' | 'dark'
+  onExportPng?: () => void
+  onExportMarkdown?: () => void
 }
 
 export const CanvasToolbar: React.FC<CanvasToolbarProps> = ({
@@ -47,10 +51,26 @@ export const CanvasToolbar: React.FC<CanvasToolbarProps> = ({
   isMinimapOpen = false,
   onToggleMinimap,
   theme = 'light',
+  onExportPng,
+  onExportMarkdown,
 }) => {
   const [showShortcuts, setShowShortcuts] = useState(false)
+  const [showExport, setShowExport] = useState(false)
+  const exportRef = useRef<HTMLDivElement>(null)
   const isLight = theme === 'light'
   const zoomPercent = Math.round(zoom * 100)
+
+  // Close export dropdown when clicking outside
+  useEffect(() => {
+    if (!showExport) return
+    const handler = (e: MouseEvent) => {
+      if (exportRef.current && !exportRef.current.contains(e.target as Node)) {
+        setShowExport(false)
+      }
+    }
+    document.addEventListener('mousedown', handler)
+    return () => document.removeEventListener('mousedown', handler)
+  }, [showExport])
 
   return (
     <div
@@ -112,6 +132,83 @@ export const CanvasToolbar: React.FC<CanvasToolbarProps> = ({
       </button>
 
       <div className={cn('h-4 w-px mx-0.5', isLight ? 'bg-slate-200' : 'bg-slate-800')} />
+
+      {/* Export Dropdown (PNG / Markdown) — only shown when handlers are provided */}
+      {(onExportPng || onExportMarkdown) && (
+        <div ref={exportRef} className="relative">
+          <button
+            type="button"
+            onClick={() => setShowExport((v) => !v)}
+            title="Export canvas"
+            className={cn(
+              'p-2 rounded-lg active:scale-95 transition-all',
+              showExport
+                ? isLight
+                  ? 'text-indigo-600 bg-slate-100'
+                  : 'text-indigo-400 bg-slate-800'
+                : isLight
+                  ? 'text-slate-600 hover:text-slate-950 hover:bg-slate-100'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
+            )}
+            aria-label="Export canvas"
+          >
+            <Download className="w-4 h-4" />
+          </button>
+
+          {showExport && (
+            <div
+              className={cn(
+                'absolute bottom-full right-0 mb-2 w-52 rounded-xl shadow-2xl text-xs z-50 overflow-hidden animate-in fade-in slide-in-from-bottom-2 duration-150',
+                isLight
+                  ? 'bg-white border border-slate-200 text-slate-700 shadow-slate-900/10'
+                  : 'bg-slate-900 border border-slate-700/80 text-slate-200'
+              )}
+            >
+              <div className={cn('px-3 py-2 text-[11px] font-semibold border-b', isLight ? 'text-slate-500 border-slate-100' : 'text-slate-400 border-slate-800')}>
+                Export Canvas
+              </div>
+
+              {onExportPng && (
+                <button
+                  type="button"
+                  onClick={() => { setShowExport(false); onExportPng() }}
+                  className={cn(
+                    'w-full flex items-center gap-2.5 px-3 py-2.5 transition-colors text-left',
+                    isLight ? 'hover:bg-slate-50' : 'hover:bg-slate-800'
+                  )}
+                >
+                  <FileImage className={cn('w-4 h-4 shrink-0', isLight ? 'text-indigo-500' : 'text-indigo-400')} />
+                  <div>
+                    <div className="font-medium">Save as PNG</div>
+                    <div className={cn('text-[10px] mt-0.5', isLight ? 'text-slate-400' : 'text-slate-500')}>
+                      High-res image of this canvas
+                    </div>
+                  </div>
+                </button>
+              )}
+
+              {onExportMarkdown && (
+                <button
+                  type="button"
+                  onClick={() => { setShowExport(false); onExportMarkdown() }}
+                  className={cn(
+                    'w-full flex items-center gap-2.5 px-3 py-2.5 transition-colors text-left',
+                    isLight ? 'hover:bg-slate-50' : 'hover:bg-slate-800'
+                  )}
+                >
+                  <FileText className={cn('w-4 h-4 shrink-0', isLight ? 'text-emerald-600' : 'text-emerald-400')} />
+                  <div>
+                    <div className="font-medium">Save as Markdown</div>
+                    <div className={cn('text-[10px] mt-0.5', isLight ? 'text-slate-400' : 'text-slate-500')}>
+                      Structured .md notes file
+                    </div>
+                  </div>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Fullscreen Toggle */}
       <button

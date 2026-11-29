@@ -17,6 +17,8 @@ import { cn } from '@/utils/cn'
 import { CanvasToolbar } from './CanvasToolbar'
 import { CanvasMinimap, type MinimapNode } from './CanvasMinimap'
 import { useCanvasKeyboard } from './hooks/useCanvasKeyboard'
+import { useCanvasExport } from './hooks/useCanvasExport'
+import type { KnowledgeFormatPayload, UserVideo } from '@/types'
 
 export interface CanvasShellProps {
   formatName: string
@@ -36,6 +38,10 @@ export interface CanvasShellProps {
   availableTypes?: string[]
   theme?: 'light' | 'dark'
   onBackToOverview?: () => void
+  payload?: KnowledgeFormatPayload
+  userVideo?: UserVideo
+  onExportPng?: () => void
+  onExportMarkdown?: () => void
   children: (state: {
     pan: { x: number; y: number }
     zoom: number
@@ -71,12 +77,27 @@ export const CanvasShell: React.FC<CanvasShellProps> = ({
   availableTypes = [],
   theme = 'light',
   onBackToOverview,
+  payload,
+  userVideo,
+  onExportPng,
+  onExportMarkdown,
   children,
   className,
   initialZoom = 0.95,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null)
   const isLight = theme === 'light'
+
+  // Canvas Export (PNG / Markdown)
+  const { exportPng, exportMarkdown } = useCanvasExport(
+    containerRef,
+    payload,
+    userVideo,
+    formatName
+  )
+
+  const handleExportPng = onExportPng || (payload ? exportPng : undefined)
+  const handleExportMarkdown = onExportMarkdown || (payload ? exportMarkdown : undefined)
 
   // Pan & Zoom state
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
@@ -97,6 +118,22 @@ export const CanvasShell: React.FC<CanvasShellProps> = ({
       if (flightTimerRef.current) clearTimeout(flightTimerRef.current)
     }
   }, [])
+
+  // Smooth entrance zoom-out flight when user enters or switches to any canvas
+  useEffect(() => {
+    // Start closer in (1.28x of initialZoom) and smoothly zoom out to reveal the full canvas
+    setZoom(initialZoom * 1.28)
+    setIsFlying(true)
+    const timer = setTimeout(() => {
+      setZoom(initialZoom)
+      const flightTimer = setTimeout(() => {
+        setIsFlying(false)
+      }, 560)
+      return () => clearTimeout(flightTimer)
+    }, 40)
+
+    return () => clearTimeout(timer)
+  }, [initialZoom, formatName])
 
   // Smooth camera flight
   const flyTo = useCallback((targetX: number, targetY: number, targetZoom: number = 1.35) => {
@@ -319,7 +356,7 @@ export const CanvasShell: React.FC<CanvasShellProps> = ({
       }}
     >
       {/* ── Top Left Floating Header & Filter Bar ── */}
-      <div className="absolute top-5 left-5 z-20 flex flex-col gap-2 max-w-sm sm:max-w-md pointer-events-auto">
+      <div data-html2canvas-ignore="true" className="absolute top-5 left-5 z-20 flex flex-col gap-2 max-w-sm sm:max-w-md pointer-events-auto">
         <div
           className={cn(
             'flex items-center gap-3 px-3.5 py-2 rounded-xl backdrop-blur-md shadow-xl transition-colors',
@@ -417,7 +454,7 @@ export const CanvasShell: React.FC<CanvasShellProps> = ({
 
       {/* ── Top Floating Back to Overview Button ── */}
       {isFocused && (
-        <div className="absolute top-5 left-1/2 -translate-x-1/2 z-30 animate-in fade-in zoom-in-95 duration-200 pointer-events-auto">
+        <div data-html2canvas-ignore="true" className="absolute top-5 left-1/2 -translate-x-1/2 z-30 animate-in fade-in zoom-in-95 duration-200 pointer-events-auto">
           <button
             type="button"
             onClick={resetCamera}
@@ -436,19 +473,21 @@ export const CanvasShell: React.FC<CanvasShellProps> = ({
 
       {/* ── Bottom Left Minimap Overview ── */}
       {minimapNodes && minimapNodes.length > 0 && (
-        <CanvasMinimap
-          nodes={minimapNodes}
-          pan={pan}
-          zoom={zoom}
-          onPanTo={handlePanTo}
-          isOpen={isMinimapOpen}
-          onToggle={() => setIsMinimapOpen((v) => !v)}
-          theme={theme}
-        />
+        <div data-html2canvas-ignore="true">
+          <CanvasMinimap
+            nodes={minimapNodes}
+            pan={pan}
+            zoom={zoom}
+            onPanTo={handlePanTo}
+            isOpen={isMinimapOpen}
+            onToggle={() => setIsMinimapOpen((v) => !v)}
+            theme={theme}
+          />
+        </div>
       )}
 
-      {/* ── Bottom Right Floating Controls (Zoom / Recenter / Fullscreen / Shortcuts) ── */}
-      <div className="absolute bottom-5 right-5 z-20">
+      {/* ── Bottom Right Floating Controls (Zoom / Recenter / Fullscreen / Export / Shortcuts) ── */}
+      <div data-html2canvas-ignore="true" className="absolute bottom-5 right-5 z-20">
         <CanvasToolbar
           zoom={zoom}
           onZoomIn={handleZoomIn}
@@ -460,6 +499,8 @@ export const CanvasShell: React.FC<CanvasShellProps> = ({
           isMinimapOpen={isMinimapOpen}
           onToggleMinimap={() => setIsMinimapOpen((v) => !v)}
           theme={theme}
+          onExportPng={handleExportPng}
+          onExportMarkdown={handleExportMarkdown}
         />
       </div>
 

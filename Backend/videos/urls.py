@@ -14,15 +14,29 @@ from .views import (
     VideoRecommendationsView,
     VideoKnowledgeFormatView,
     SegmentChatView,
+    UserVideoShareView,
+    PublicCanvasDetailView,
+    PublicCanvasFormatView,
+    VideoExportBundleView,
+    VideoExportBundleStatusView,
+    VideoExportBundleDownloadView,
+    VideoHighlightDownloadView,
 )
 
 urlpatterns = [
     # Video search
     path('search/',                                      VideoSearchView.as_view(),              name='video-search'),
 
+    # Public Read-Only Canvas Access
+    path('public/canvas/<uuid:share_token>/',            PublicCanvasDetailView.as_view(),       name='public-canvas-detail'),
+    path('public/canvas/<uuid:share_token>/formats/<str:format_type>/', PublicCanvasFormatView.as_view(), name='public-canvas-format'),
+
     # UserVideo CRUD
     path('',                                             UserVideoListCreateView.as_view(),       name='uservideo-list'),
     path('<str:pk>/',                                    UserVideoDetailView.as_view(),           name='uservideo-detail'),
+
+    # Canvas Public Sharing Toggle (owner only)
+    path('<uuid:video_pk>/share/',                       UserVideoShareView.as_view(),            name='uservideo-share'),
 
     # Cuts (nested under a user video)
     path('<uuid:video_pk>/cuts/',                        VideoCutListCreateView.as_view(),        name='videocut-list'),
@@ -38,6 +52,12 @@ urlpatterns = [
 
     # Force-download the cut clip (.mp4) — bypasses cross-origin download restriction
     path('<uuid:video_pk>/cuts/<uuid:cut_pk>/file/',    VideoCutFileDownloadView.as_view(),       name='videocut-file'),
+
+    # Export Bundle & Stitched Highlight Reel
+    path('<uuid:video_pk>/export/bundle/',               VideoExportBundleView.as_view(),          name='video-export-bundle'),
+    path('<uuid:video_pk>/export/bundle/status/',        VideoExportBundleStatusView.as_view(),    name='video-export-bundle-status'),
+    path('<uuid:video_pk>/export/bundle/download/',      VideoExportBundleDownloadView.as_view(),  name='video-export-bundle-download'),
+    path('<uuid:video_pk>/export/highlight/',            VideoHighlightDownloadView.as_view(),      name='video-export-highlight'),
 
     # Recommendations (AI underground discovery)
     path('<uuid:video_pk>/recommendations/',             VideoRecommendationsView.as_view(),      name='uservideo-recommendations'),

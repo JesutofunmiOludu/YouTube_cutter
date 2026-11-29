@@ -20,3 +20,6 @@ export type { TimelineRulerProps }     from './TimelineRuler'
 
 export { default as TranscriptPanel }  from './TranscriptPanel'
 export type { TranscriptPanelProps }   from './TranscriptPanel'
+
+export { default as SegmentPreviewPlayer } from './SegmentPreviewPlayer'
+export type { SegmentPreviewPlayerProps }  from './SegmentPreviewPlayer'

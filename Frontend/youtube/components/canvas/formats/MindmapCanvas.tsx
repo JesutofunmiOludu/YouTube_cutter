@@ -43,9 +43,41 @@ export interface MindmapCanvasProps {
 
 function formatTime(seconds: number): string {
   if (isNaN(seconds) || seconds < 0) return '00:00'
-  const m = Math.floor(seconds / 60)
+  const h = Math.floor(seconds / 3600)
+  const m = Math.floor((seconds % 3600) / 60)
   const s = Math.floor(seconds % 60)
+  if (h > 0) {
+    return `${h}:${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`
+  }
   return `${m}:${s < 10 ? '0' : ''}${s}`
+}
+
+function getBoxRayIntersection(
+  boxW: number,
+  boxH: number,
+  angle: number,
+  margin: number = 0
+): { x: number; y: number } {
+  const halfW = boxW / 2 + margin
+  const halfH = boxH / 2 + margin
+  const cos = Math.cos(angle)
+  const sin = Math.sin(angle)
+
+  if (Math.abs(cos) < 1e-6) {
+    return { x: 0, y: Math.sign(sin) * halfH }
+  }
+
+  const slope = sin / cos
+  const edgeX = Math.sign(cos) * halfW
+  const edgeY = edgeX * slope
+
+  if (Math.abs(edgeY) <= halfH) {
+    return { x: edgeX, y: edgeY }
+  } else {
+    const edgeY2 = Math.sign(sin) * halfH
+    const edgeX2 = edgeY2 / slope
+    return { x: edgeX2, y: edgeY2 }
+  }
 }
 
 function formatDuration(seconds: number): string {
@@ -288,6 +320,8 @@ export const MindmapCanvas: React.FC<MindmapCanvasProps> = ({
       nodeCount={nodes.length}
       centralTheme={payload.central_theme}
       icon={GitFork}
+      payload={payload}
+      userVideo={userVideo}
       searchQuery={searchQuery}
       onSearchChange={setSearchQuery}
       typeFilter={activeTypeFilter}
@@ -298,6 +332,7 @@ export const MindmapCanvas: React.FC<MindmapCanvasProps> = ({
         setFocusedGroupId(null)
         collapseAll()
       }}
+      initialZoom={0.88}
       className={className}
     >
       {({ flyTo, resetCamera, isFocused }) => {
@@ -322,7 +357,7 @@ export const MindmapCanvas: React.FC<MindmapCanvasProps> = ({
           <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-0 h-0">
             {/* ── Top Floating Chapter Toolbar ── */}
             {isGrouped && (
-              <div className="absolute -top-[340px] left-0 -translate-x-1/2 z-30 flex items-center gap-2 bg-white/95 border border-slate-200/90 backdrop-blur-md px-3.5 py-1.5 rounded-full shadow-lg shadow-slate-900/5">
+              <div className="absolute -top-[390px] left-0 -translate-x-1/2 z-30 flex items-center gap-2 bg-white/95 border border-slate-200/90 backdrop-blur-md px-3.5 py-1.5 rounded-full shadow-lg shadow-slate-900/5 whitespace-nowrap">
                 <span className="text-[11px] font-semibold text-slate-700 flex items-center gap-1.5">
                   <Layers className="w-3.5 h-3.5 text-indigo-600" />
                   {groups.length} Chapters ({nodes.length} Concepts)
@@ -397,11 +432,13 @@ export const MindmapCanvas: React.FC<MindmapCanvasProps> = ({
               {hubLayout.map(({ group, groupX, groupY, isExp, children }) => {
                 const angle = Math.atan2(groupY, groupX)
                 // Center exit point on boundary of 240x140 card
-                const rootX = Math.round(118 * Math.cos(angle))
-                const rootY = Math.round(68 * Math.sin(angle))
-                // Chapter entry point on boundary of 220x96 card (slightly outside border for marker visibility)
-                const targetX = Math.round(groupX - 114 * Math.cos(angle))
-                const targetY = Math.round(groupY - 50 * Math.sin(angle))
+                const centerExit = getBoxRayIntersection(240, 140, angle, 2)
+                const rootX = Math.round(centerExit.x)
+                const rootY = Math.round(centerExit.y)
+                // Chapter entry point on boundary of 236x140 card facing center origin
+                const cardEntry = getBoxRayIntersection(236, 140, angle + Math.PI, 6)
+                const targetX = Math.round(groupX + cardEntry.x)
+                const targetY = Math.round(groupY + cardEntry.y)
 
                 // Smooth radial curve spline directly from center video card edge to chapter card
                 const dist = Math.hypot(targetX - rootX, targetY - rootY)
@@ -578,7 +615,7 @@ export const MindmapCanvas: React.FC<MindmapCanvasProps> = ({
                 if (colonMatch && colonMatch[1].trim().length >= 4) {
                   displayTitle = colonMatch[1].trim()
                 } else {
-                  displayTitle = allGroupNodes[0].title.replace(/^(segment|part|chapter|section|branch)\s*\d+[:\-]?\s*/i, '').slice(0, 26)
+                  displayTitle = allGroupNodes[0].title.replace(/^(segment|part|chapter|section|branch)\s*\d+[:\-]?\s*/i, '').trim()
                 }
               }
               if (!displayTitle) displayTitle = group.label
@@ -591,7 +628,7 @@ export const MindmapCanvas: React.FC<MindmapCanvasProps> = ({
                     onMouseLeave={() => setHoveredGroupId(null)}
                     onClick={() => handleGroupClick(group, groupX, groupY, groupAngle)}
                     className={cn(
-                      'absolute z-20 -translate-x-1/2 -translate-y-1/2 w-[220px] p-3 rounded-2xl cursor-pointer shadow-sm border transition-all duration-300 select-none text-left',
+                      'absolute z-20 -translate-x-1/2 -translate-y-1/2 w-[236px] p-3 rounded-2xl cursor-pointer shadow-sm border transition-all duration-300 select-none text-left',
                       'bg-[#EEF0FF] border-[#C7D2FE] text-[#312E81] hover:border-indigo-400 hover:shadow-md active:scale-95',
                       isFocusedGroup && 'ring-2 ring-indigo-500 shadow-lg scale-105',
                       isDimmed && 'opacity-20 pointer-events-none'
@@ -599,12 +636,12 @@ export const MindmapCanvas: React.FC<MindmapCanvasProps> = ({
                     style={{ left: groupX, top: groupY }}
                   >
                     {/* Header Row: Title & Concept Count */}
-                    <div className="flex items-center justify-between gap-1.5">
-                      <div className="text-xs font-bold text-[#1E1B4B] leading-tight line-clamp-1" title={displayTitle}>
+                    <div className="flex items-start justify-between gap-1.5">
+                      <div className="text-xs font-bold text-[#1E1B4B] leading-snug line-clamp-2" title={displayTitle}>
                         {displayTitle}
                       </div>
                       {allGroupNodes.length > 0 && (
-                        <span className="shrink-0 text-[9px] px-1.5 py-0.2 rounded-full bg-indigo-100 text-indigo-700 font-mono font-semibold">
+                        <span className="shrink-0 mt-0.5 text-[9px] px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 font-mono font-semibold">
                           {allGroupNodes.length} nodes
                         </span>
                       )}
@@ -615,11 +652,11 @@ export const MindmapCanvas: React.FC<MindmapCanvasProps> = ({
                       <div className="mt-1.5 flex flex-wrap gap-1">
                         {group.topics.slice(0, 3).map((topic, tIdx) => {
                           let cleanTopic = topic.replace(/^(sql\s*(data\s*types?|constraints?)?|overview|intro)[:\-–]\s*/i, '').trim()
-                          if (cleanTopic.length > 22) cleanTopic = cleanTopic.slice(0, 20) + '...'
+                          if (cleanTopic.length > 32) cleanTopic = cleanTopic.slice(0, 30) + '...'
                           return (
                             <span
                               key={`topic-pill-${group.id}-${tIdx}`}
-                              className="text-[9px] text-[#4338CA] bg-white/80 px-1.5 py-0.5 rounded border border-indigo-200/60 font-medium truncate max-w-[200px]"
+                              className="text-[9px] text-[#4338CA] bg-white/80 px-1.5 py-0.5 rounded border border-indigo-200/60 font-medium truncate max-w-[214px]"
                             >
                               • {cleanTopic || topic}
                             </span>
