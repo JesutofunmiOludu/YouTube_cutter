@@ -59,12 +59,13 @@ import {
 import { cn }              from '@/utils/cn'
 import { Spinner }         from '@/components/ui/Spinner'
 import { useToast }        from '@/components/ui/Toast'
+import { useAuthStore }    from '@/store/auth.store'
 import CutTimeline         from '@/components/video/CutTimeline'
 import ChatWindow          from '@/components/chat/ChatWindow'
 import AddVideoModal       from '@/components/chat/AddVideoModal'
 import ResearchReport      from '@/components/research/ResearchReport'
 import { SearchResultCard } from '@/components/research/SearchResultCard'
-import { apiClient }       from '@/utils/apiClient'
+import { apiClient, ensureUserVideoRecord, getApiErrorMessage } from '@/utils/apiClient'
 import { useSubscription }  from '@/hooks/useSubscription'
 import { UpgradeModal }     from '@/components/ui/UpgradeModal'
 import type { GatedFeature } from '@/hooks/useSubscription'
@@ -1299,7 +1300,7 @@ function LeftPanel({
   chatSession: ChatSession | null
   chatLoading: boolean
   chatTyping: boolean
-  onSendMessage: (content: string) => void
+  onSendMessage: (content: string, focusVideoId?: string | null) => void
   onAddVideo: (video: UserVideo) => Promise<void>
   onRemoveVideo: (videoId: string) => void
   researchSession: ResearchSession | null
@@ -1315,9 +1316,11 @@ function LeftPanel({
 }) {
   // ── Add Video modal state ────────────────────────────────
   const { toast } = useToast()
+  const user = useAuthStore((s) => s.user)
   const { canUse } = useSubscription()
   const [showAddVideo,    setShowAddVideo]    = useState(false)
   const [showMultiUpgrade, setShowMultiUpgrade] = useState(false)
+  const [dismissedNoTranscript, setDismissedNoTranscript] = useState(false)
 
   const handleAddVideo = useCallback(async (video: UserVideo) => {
     await onAddVideo(video)
@@ -1326,9 +1329,9 @@ function LeftPanel({
   }, [onAddVideo, onTabChange])
 
   const TABS: { id: LeftTab; label: string; icon: React.ReactNode }[] = [
-    { id: 'transcripts', label: 'Transcripts', icon: <FileText  className="w-3.5 h-3.5" aria-hidden="true" /> },
-    { id: 'chat',        label: 'Chat',        icon: <MessageSquare className="w-3.5 h-3.5" aria-hidden="true" /> },
-    { id: 'research',    label: 'Research',    icon: <Globe     className="w-3.5 h-3.5" aria-hidden="true" /> },
+    { id: 'transcripts', label: 'Transcripts', icon: <FileText  className="w-3.5 h-3.5 shrink-0" aria-hidden="true" /> },
+    { id: 'chat',        label: 'Chat',        icon: <MessageSquare className="w-3.5 h-3.5 shrink-0" aria-hidden="true" /> },
+    { id: 'research',    label: 'Research',    icon: <Globe     className="w-3.5 h-3.5 shrink-0" aria-hidden="true" /> },
   ]
 
   // Active transcript segment
@@ -1416,8 +1419,8 @@ function LeftPanel({
       )}
 
       <div className="flex flex-col h-full">
-        {/* Tab bar */}
-        <div className="flex border-b border-[var(--color-border-tertiary)] shrink-0" role="tablist">
+        {/* Tab bar (desktop only — mobile uses the top Workspace switcher) */}
+        <div className="hidden md:flex border-b border-[var(--color-border-tertiary)] shrink-0" role="tablist">
           {TABS.map((t) => (
             <button
               key={t.id}
@@ -1425,14 +1428,14 @@ function LeftPanel({
               aria-selected={activeTab === t.id}
               onClick={() => onTabChange(t.id)}
               className={cn(
-                'flex-1 py-2.5 flex items-center justify-center gap-1.5 text-[11px] font-semibold border-b-2 transition-colors focus-visible:outline-none uppercase tracking-wide',
+                'flex-1 min-w-0 px-2 py-2.5 flex items-center justify-center gap-1.5 text-[11px] font-semibold border-b-2 transition-colors focus-visible:outline-none uppercase tracking-wide',
                 activeTab === t.id
                   ? 'border-primary-600 text-primary-600'
                   : 'border-transparent text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]',
               )}
             >
               {t.icon}
-              {t.label}
+              <span className="truncate">{t.label}</span>
             </button>
           ))}
         </div>
@@ -1535,78 +1538,58 @@ function LeftPanel({
             </div>
           )}
 
-          {/* Chat ── fully embedded with videos list */}
+          {/* Chat ── distilled single-chrome container so messages get maximum vertical height */}
           {activeTab === 'chat' && (
             <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
+              <UpgradeModal
+                open={showMultiUpgrade}
+                onClose={() => setShowMultiUpgrade(false)}
+                feature="multi_video_chat"
+              />
+
               {chatLoading ? (
                 <div className="flex items-center justify-center flex-1">
                   <Spinner size="md" />
                 </div>
               ) : chatSession ? (
                 <>
-                  {/* Videos in this chat */}
-                  <div className="shrink-0 border-b border-[var(--color-border-tertiary)] bg-[var(--color-bg-secondary)] px-3 py-2.5">
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-[10px] font-bold text-[var(--color-text-tertiary)] uppercase tracking-widest">
-                        Videos in this chat
+                  {/* Compact dismissible notice when video has no transcript */}
+                  {transcript.length === 0 && !dismissedNoTranscript && (
+                    <div
+                      className="px-3 py-1.5 border-b border-amber-200/80 bg-amber-50/90 text-amber-800 text-[11px] flex items-center justify-between gap-2 shrink-0"
+                      title="Chat is running in General Knowledge mode because this video has no transcript."
+                    >
+                      <span className="truncate">
+                        ⚠️ <strong>General Knowledge mode</strong> — no transcript
                       </span>
                       <button
-                        onClick={() => setShowAddVideo(true)}
-                        className="flex items-center gap-1 text-[10px] font-semibold text-primary-600 hover:text-primary-700 transition-colors"
-                        title="Add another video to this chat"
+                        type="button"
+                        onClick={() => setDismissedNoTranscript(true)}
+                        aria-label="Dismiss notice"
+                        className="p-0.5 rounded hover:bg-amber-200/50 text-amber-700 shrink-0"
                       >
-                        <Plus className="w-3 h-3" />
-                        Add
+                        <X className="w-3.5 h-3.5" />
                       </button>
-                    </div>
-                    <div className="flex flex-col gap-1">
-                      {chatSession.videos.length === 0 ? (
-                        <p className="text-caption text-[var(--color-text-tertiary)] italic">No videos attached yet.</p>
-                      ) : (
-                        chatSession.videos.map((uv) => (
-                          <div
-                            key={uv.id}
-                            className="flex items-center gap-2 py-1.5 px-2 rounded-lg hover:bg-[var(--color-bg-tertiary)] group transition-colors"
-                          >
-                            {/* Play icon */}
-                            <div className="w-5 h-5 rounded-full bg-primary-100 flex items-center justify-center shrink-0">
-                              <Play className="w-2.5 h-2.5 text-primary-600 fill-primary-600" aria-hidden="true" />
-                            </div>
-                            {/* Title */}
-                            <span className="flex-1 text-[11px] font-medium text-[var(--color-text-primary)] truncate leading-tight">
-                              {uv.video.title}
-                            </span>
-                            {/* Remove (only if more than 1 video) */}
-                            {chatSession.videos.length > 1 && (
-                              <button
-                                onClick={() => onRemoveVideo(uv.id)}
-                                className="opacity-0 group-hover:opacity-100 w-4 h-4 flex items-center justify-center text-[var(--color-text-tertiary)] hover:text-red-500 transition-all shrink-0"
-                                aria-label={`Remove ${uv.video.title}`}
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            )}
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Warning banner if no transcript is available */}
-                  {transcript.length === 0 && (
-                    <div className="mx-4 my-2 p-2.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-caption flex gap-2 items-start shrink-0 leading-normal">
-                      <span>⚠️</span>
-                      <div>
-                        Chat is running in <strong>General Knowledge mode</strong> because this video has no transcript.
-                      </div>
                     </div>
                   )}
 
-                  {/* Chat messages */}
+                  {/* Chat messages + unified scope/video header + safe-area composer */}
                   <ChatWindow
                     session={chatSession}
+                    currentUser={user}
                     isTyping={chatTyping}
+                    compact
                     onSendMessage={onSendMessage}
+                    onAddVideo={() => {
+                      const hasAccess = canUse('multi_video_chat') || (user as any)?.is_staff || (user as any)?.is_superuser
+                      if (chatSession.videos.length >= 1 && !hasAccess) {
+                        setShowMultiUpgrade(true)
+                        return
+                      }
+                      setShowAddVideo(true)
+                    }}
+                    onUpgradeRequired={() => setShowMultiUpgrade(true)}
+                    onRemoveVideo={onRemoveVideo}
                     onSeek={onSeek}
                     className="flex-1 min-h-0"
                   />
@@ -1637,50 +1620,6 @@ function LeftPanel({
             />
           )}
         </div>
-
-        {/* Add Video footer - only show on chat tab to maximize transcript and research space */}
-        {activeTab === 'chat' && (
-          <div className="shrink-0 p-3 border-t border-[var(--color-border-tertiary)]">
-            {/* Multi-video upgrade modal */}
-            <UpgradeModal
-              open={showMultiUpgrade}
-              onClose={() => setShowMultiUpgrade(false)}
-              feature="multi_video_chat"
-            />
-
-            {chatSession?.videos && chatSession.videos.length >= 1 && !canUse('multi_video_chat') ? (
-              // Free user, already has 1 video → show upgrade button
-              <button
-                onClick={() => setShowMultiUpgrade(true)}
-                className={cn(
-                  'w-full flex items-center justify-center gap-2 h-10 rounded-xl',
-                  'text-body-sm font-semibold transition-colors',
-                  'border border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100 hover:border-amber-300',
-                )}
-              >
-                <Lock className="w-3.5 h-3.5" aria-hidden="true" />
-                Add Video to Chat
-                <span className="text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded-full bg-amber-200 text-amber-800">
-                  Premium
-                </span>
-              </button>
-            ) : (
-              <button
-                onClick={() => setShowAddVideo(true)}
-                className={cn(
-                  'w-full flex items-center justify-center gap-2 h-10 rounded-xl',
-                  'text-body-sm font-semibold transition-colors',
-                  'bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)]',
-                  'border-2 border-dashed border-[var(--color-border-secondary)]',
-                  'hover:border-primary-300 hover:text-primary-600 hover:bg-primary-50/30',
-                )}
-              >
-                <Plus className="w-4 h-4" aria-hidden="true" />
-                Add Video to Chat
-              </button>
-            )}
-          </div>
-        )}
       </div>
     </>
   )
@@ -1956,8 +1895,8 @@ export default function WorkspacePage() {
   const { toast }   = useToast()
 
   // ── Panel widths (px) ─────────────────────────────────────
-  const LEFT_DEFAULT  = 220
-  const LEFT_MIN      = 160
+  const LEFT_DEFAULT  = 360
+  const LEFT_MIN      = 260
   const LEFT_MAX      = 800
   const LEFT_COLLAPSED = 0
 
@@ -2547,7 +2486,7 @@ export default function WorkspacePage() {
   }, [cuts, userVideoId, userVideo, toast])
 
   // Chat actions
-  const handleSendMessage = useCallback(async (content: string) => {
+  const handleSendMessage = useCallback(async (content: string, focusVideoId?: string | null) => {
     if (!chatSession) return
     const tempUserMsgId = `m_temp_${Date.now()}`
     const userMsg: ChatMessage = {
@@ -2562,7 +2501,11 @@ export default function WorkspacePage() {
     setChatTyping(true)
 
     try {
-      await apiClient.post(`/chat/sessions/${chatSession.id}/messages/`, { content })
+      const payload: Record<string, unknown> = { content }
+      if (focusVideoId) {
+        payload.focus_video_id = focusVideoId
+      }
+      await apiClient.post(`/chat/sessions/${chatSession.id}/messages/`, payload)
       const res = await apiClient.get(`/chat/sessions/${chatSession.id}/`)
       setChatSession(res.data)
     } catch (err: any) {
@@ -2582,18 +2525,9 @@ export default function WorkspacePage() {
   const handleAddVideo = useCallback(async (video: UserVideo) => {
     if (!chatSession) return
     try {
-      let realUserVideoId = video.id
+      const realUserVideoId = await ensureUserVideoRecord(video)
 
-      // 1. Only create a new UserVideo record if it's from a raw URL input or search (starts with uv_)
-      if (video.id.startsWith('uv_')) {
-        const videoRes = await apiClient.post('/videos/', {
-          youtube_id: video.video.youtube_id,
-          storage_type: 'reference'
-        })
-        realUserVideoId = videoRes.data.id
-      }
-
-      // 2. Add the real UUID to the chat session
+      // Add the real UUID to the chat session
       await apiClient.post(`/chat/sessions/${chatSession.id}/videos/`, {
         user_video_id: realUserVideoId,
       })
@@ -2601,16 +2535,12 @@ export default function WorkspacePage() {
       const res = await apiClient.get(`/chat/sessions/${chatSession.id}/`)
       setChatSession(res.data)
     } catch (err: any) {
-      console.error('Failed to add video to chat', err)
-      const errorPayload = err?.response?.data?.error
-      if (errorPayload?.message) {
-        toast.error(errorPayload.message)
-      } else {
-        toast.error('Failed to add video to chat.')
-      }
+      const msg = getApiErrorMessage(err, 'Failed to add video to chat.')
+      console.warn('Failed to add video to chat:', msg)
+      toast.error(msg)
       throw err
     }
-  }, [chatSession])
+  }, [chatSession, toast])
 
   const handleRemoveVideo = useCallback(async (videoId: string) => {
     if (!chatSession) return
@@ -3037,7 +2967,7 @@ export default function WorkspacePage() {
         {/* ── LEFT PANEL (Transcripts / Chat / Research + Add Video) ── */}
         <div
           className={cn(
-            "flex-col bg-[var(--color-bg-primary)] shrink-0 overflow-hidden",
+            "flex-col bg-[var(--color-bg-primary)] shrink-0 overflow-hidden md:max-w-[40vw] lg:max-w-none",
             !isLeftDragging && "transition-[width] duration-fast",
             mobileTab !== 'cuts' ? 'flex flex-1 md:hidden' : 'hidden md:flex'
           )}
@@ -3270,14 +3200,16 @@ export default function WorkspacePage() {
         </div>
       </div>
 
-      {/* ── Floating Action Bubble (FAB) ── */}
-      <button
-        onClick={() => setIsMobileDrawerOpen(true)}
-        className="fixed bottom-20 right-4 z-40 md:hidden w-14 h-14 rounded-full bg-primary-600 text-white shadow-lg flex items-center justify-center hover:bg-primary-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-200"
-        aria-label="Quick actions"
-      >
-        <MessageSquare className="w-6 h-6" />
-      </button>
+      {/* ── Floating Action Bubble (FAB) — hidden outside Cuts tab so it never covers Chat/Research composers ── */}
+      {mobileTab === 'cuts' && (
+        <button
+          onClick={() => setIsMobileDrawerOpen(true)}
+          className="fixed bottom-6 right-4 z-40 md:hidden w-14 h-14 rounded-full bg-primary-600 text-white shadow-lg flex items-center justify-center hover:bg-primary-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-200"
+          aria-label="Quick actions"
+        >
+          <MessageSquare className="w-6 h-6" />
+        </button>
+      )}
 
       {/* ── Quick Actions Drawer Overlay ── */}
       {isMobileDrawerOpen && (

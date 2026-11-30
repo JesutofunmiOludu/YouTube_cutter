@@ -1,5 +1,8 @@
+import logging
 from rest_framework import serializers
 from .models import Video, UserVideo, VideoCut, Transcription, TranscriptSegment
+
+logger = logging.getLogger(__name__)
 
 
 # ── Video (shared metadata) ────────────────────────────────
@@ -71,6 +74,10 @@ class UserVideoSerializer(serializers.ModelSerializer):
     video = VideoSerializer(read_only=True)
     cuts  = VideoCutSerializer(many=True, read_only=True)
     youtube_id  = serializers.CharField(write_only=True, help_text='YouTube video ID to save')
+    title            = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True)
+    channel_name     = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True)
+    duration_seconds = serializers.IntegerField(write_only=True, required=False, allow_null=True)
+    thumbnail_url    = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True)
 
     class Meta:
         model  = UserVideo
@@ -79,6 +86,7 @@ class UserVideoSerializer(serializers.ModelSerializer):
             'preferred_format', 'storage_type', 'file_url',
             'processing_status', 'processing_stage', 'saved_at', 'last_accessed_at',
             'is_public', 'share_token',
+            'title', 'channel_name', 'duration_seconds', 'thumbnail_url',
         )
         read_only_fields = (
             'id', 'video', 'cuts', 'file_url',
@@ -95,7 +103,20 @@ class UserVideoSerializer(serializers.ModelSerializer):
         return value
 
     def create(self, validated_data):
-        youtube_id         = validated_data.pop('youtube_id')
+        youtube_id         = validated_data.pop('youtube_id').strip()
+        fallback_title     = validated_data.pop('title', None)
+        fallback_channel   = validated_data.pop('channel_name', None)
+        fallback_duration  = validated_data.pop('duration_seconds', None)
+        fallback_thumbnail = validated_data.pop('thumbnail_url', None)
+        fallback_meta = None
+        if fallback_title or fallback_channel or fallback_thumbnail or fallback_duration is not None:
+            fallback_meta = {
+                'title': fallback_title,
+                'channel_name': fallback_channel,
+                'duration_seconds': fallback_duration,
+                'thumbnail_url': fallback_thumbnail,
+            }
+
         transcription_mode = validated_data.get('transcription_mode', UserVideo.TranscriptionMode.STANDARD)
         preferred_format   = validated_data.get('preferred_format', UserVideo.PreferredFormat.STANDARD)
         user               = self.context['request'].user
@@ -112,10 +133,11 @@ class UserVideoSerializer(serializers.ModelSerializer):
         # Get or create the shared Video record
         from .utils import fetch_or_create_video
         try:
-            video = fetch_or_create_video(youtube_id)
+            video = fetch_or_create_video(youtube_id, fallback_meta=fallback_meta)
         except ValueError as exc:
             raise serializers.ValidationError({'youtube_id': str(exc)})
-        except Exception:
+        except Exception as exc:
+            logger.exception("Failed to fetch/create video for youtube_id=%s: %s", youtube_id, exc)
             raise serializers.ValidationError({
                 'youtube_id': 'Could not fetch video information. Please check the link and try again.'
             })

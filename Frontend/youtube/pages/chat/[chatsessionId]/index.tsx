@@ -16,7 +16,7 @@ import { AppShell }     from '@/components/layout/AppShell'
 import { ChatWindow, AddVideoModal } from '@/components/chat'
 import { VideoIngestionHero } from '@/components/workspace/VideoIngestionHero'
 import type { TranscriptionEngine } from '@/components/workspace/UnifiedIngestionBar'
-import { apiClient }    from '@/utils/apiClient'
+import { apiClient, ensureUserVideoRecord, getApiErrorMessage } from '@/utils/apiClient'
 import { Spinner }      from '@/components/ui/Spinner'
 import type { ChatSession, ChatMessage, UserVideo, KnowledgeFormatType } from '@/types'
 
@@ -203,18 +203,9 @@ export default function ChatPage() {
   const handleAddVideo = useCallback(async (video: UserVideo) => {
     if (!sessionId) return
     try {
-      let realUserVideoId = video.id
+      const realUserVideoId = await ensureUserVideoRecord(video)
 
-      // 1. Only create a new UserVideo record if it's from a raw URL input (starts with uv_)
-      if (video.id.startsWith('uv_')) {
-        const videoRes = await apiClient.post('/videos/', {
-          youtube_id: video.video.youtube_id,
-          storage_type: 'reference'
-        })
-        realUserVideoId = videoRes.data.id
-      }
-      
-      // 2. Add the real UUID to the chat session
+      // Add the real UUID to the chat session
       await apiClient.post(`/chat/sessions/${sessionId}/videos/`, {
         user_video_id: realUserVideoId,
       })
@@ -225,16 +216,12 @@ export default function ChatPage() {
       setShowAddVideo(false)
       fetchSessions()
     } catch (err: any) {
-      console.error('Failed to add video', err)
-      const errorPayload = err?.response?.data?.error
-      if (errorPayload?.message) {
-        toast.error(errorPayload.message)
-      } else {
-        toast.error('Failed to add video to chat.')
-      }
+      const msg = getApiErrorMessage(err, 'Failed to add video to chat.')
+      console.warn('Failed to add video:', msg)
+      toast.error(msg)
       throw err
     }
-  }, [sessionId, fetchSessions])
+  }, [sessionId, fetchSessions, toast])
 
   const handleRemoveVideo = useCallback(async (videoId: string) => {
     if (!sessionId) return

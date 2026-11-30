@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { Plus, X, Video, Library, Link2, Search, Sparkles, Compass } from 'lucide-react'
 import { cn } from '@/utils/cn'
 import { Spinner } from '@/components/ui/Spinner'
-import { apiClient } from '@/utils/apiClient'
+import { apiClient, getApiErrorMessage } from '@/utils/apiClient'
 import { formatDuration } from '@/components/video/VideoCard'
 import type { UserVideo } from '@/types'
 
@@ -233,8 +233,7 @@ export default function AddVideoModal({
     try {
       await onAdd(video)
     } catch (err: any) {
-      const errorPayload = err?.response?.data?.error
-      setError(errorPayload?.message ?? 'Failed to add video to chat.')
+      setError(getApiErrorMessage(err, 'Failed to add video to chat.'))
     } finally {
       setLoading(false)
       setSelectedLibraryVideoId(null)
@@ -272,8 +271,7 @@ export default function AddVideoModal({
     try {
       await onAdd(newVideo)
     } catch (err: any) {
-      const errorPayload = err?.response?.data?.error
-      setError(errorPayload?.message ?? 'Failed to add video to chat.')
+      setError(getApiErrorMessage(err, 'Failed to add video to chat.'))
       setLoading(false)
       setSelectedRelatedId(null)
     }
@@ -314,8 +312,7 @@ export default function AddVideoModal({
     try {
       await onAdd(newVideo)
     } catch (err: any) {
-      const errorPayload = err?.response?.data?.error
-      setError(errorPayload?.message ?? 'Failed to add video to chat.')
+      setError(getApiErrorMessage(err, 'Failed to add video to chat.'))
       setLoading(false)
     }
   }

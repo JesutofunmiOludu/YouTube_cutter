@@ -1,5 +1,6 @@
 import axios from 'axios'
 import { useAuthStore } from '@/store/auth.store'
+import type { UserVideo } from '@/types'
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -84,3 +85,45 @@ apiClient.interceptors.response.use(
     return Promise.reject(error)
   }
 )
+
+/** Extract human-readable error message from DRF / custom_exception_handler payloads. */
+export function getApiErrorMessage(err: any, fallback = 'An unexpected error occurred.'): string {
+  const errPayload = err?.response?.data?.error
+  const detailMsg = errPayload?.details?.[0]?.message
+  if (detailMsg) return String(detailMsg)
+  if (errPayload?.message && errPayload.message !== 'Request validation failed.') {
+    return String(errPayload.message)
+  }
+  return String(
+    errPayload?.message ||
+    err?.response?.data?.detail ||
+    err?.message ||
+    fallback
+  )
+}
+
+/** Persist a transient (`uv_...`) search/URL video candidate into a real UserVideo UUID. */
+export async function ensureUserVideoRecord(video: UserVideo): Promise<string> {
+  if (!video.id.startsWith('uv_')) {
+    return video.id
+  }
+  const ytId = video.video.youtube_id
+  const payload: Record<string, unknown> = {
+    youtube_id: ytId,
+    storage_type: 'reference',
+  }
+  if (video.video.title && video.video.title !== `YouTube Video (${ytId})`) {
+    payload.title = video.video.title
+  }
+  if (video.video.channel_name && video.video.channel_name !== 'YouTube') {
+    payload.channel_name = video.video.channel_name
+  }
+  if (typeof video.video.duration_seconds === 'number' && video.video.duration_seconds > 0) {
+    payload.duration_seconds = video.video.duration_seconds
+  }
+  if (video.video.thumbnail_url) {
+    payload.thumbnail_url = video.video.thumbnail_url
+  }
+  const videoRes = await apiClient.post('/videos/', payload)
+  return videoRes.data.id
+}

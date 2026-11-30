@@ -33,6 +33,10 @@ export default function App({ Component, pageProps }: AppPropsWithLayout) {
   return (
     <QueryProvider>
       <Head>
+        <meta
+          name="viewport"
+          content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+        />
         <title>ClipMide</title>
         <meta name="application-name" content="ClipMide" />
         <link rel="icon" href="/logo.png" />

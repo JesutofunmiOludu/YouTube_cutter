@@ -1,18 +1,37 @@
 """
 Utility helpers for the videos app.
 """
+import logging
 import requests
 from django.conf import settings
 from django.utils.dateparse import parse_date
 
 from .models import Video
 
+logger = logging.getLogger(__name__)
 
-def fetch_or_create_video(youtube_id: str) -> Video:
+
+def _build_fallback_meta(youtube_id: str, fallback_meta: dict | None = None) -> dict:
+    """Build safe Video model field defaults from optional caller-supplied metadata."""
+    fb = fallback_meta or {}
+    return {
+        'title':            (fb.get('title') or f'YouTube Video ({youtube_id})')[:500],
+        'description':      fb.get('description') or '',
+        'thumbnail_url':    (fb.get('thumbnail_url') or f'https://img.youtube.com/vi/{youtube_id}/hqdefault.jpg')[:500],
+        'duration_seconds': int(fb.get('duration_seconds') or 0),
+        'channel_id':       (fb.get('channel_id') or '')[:50],
+        'channel_name':     (fb.get('channel_name') or 'Unknown Channel')[:255],
+        'category':         fb.get('category'),
+        'published_at':     fb.get('published_at'),
+    }
+
+
+def fetch_or_create_video(youtube_id: str, fallback_meta: dict | None = None) -> Video:
     """
     Return an existing Video record or fetch metadata from the
     YouTube Data API v3 and create a new one.
-    Falls back to minimal stub data when no API key is configured.
+    Falls back to caller-supplied metadata or minimal stub data when no API key is
+    configured or YouTube metadata lookup fails transiently.
     """
     try:
         return Video.objects.get(youtube_id=youtube_id)
@@ -21,19 +40,22 @@ def fetch_or_create_video(youtube_id: str) -> Video:
 
     api_key = settings.YOUTUBE_API_KEY
     if api_key:
-        meta = _fetch_youtube_metadata(youtube_id, api_key)
+        try:
+            meta = _fetch_youtube_metadata(youtube_id, api_key)
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "YouTube metadata fetch failed for youtube_id=%s (%s); %s",
+                youtube_id,
+                exc,
+                "using caller fallback metadata" if fallback_meta else "no fallback metadata provided",
+            )
+            if not fallback_meta:
+                raise
+            meta = _build_fallback_meta(youtube_id, fallback_meta)
     else:
-        # Stub — useful during development without a key
-        meta = {
-            'title':            f'YouTube Video ({youtube_id})',
-            'description':      '',
-            'thumbnail_url':    f'https://img.youtube.com/vi/{youtube_id}/hqdefault.jpg',
-            'duration_seconds': 0,
-            'channel_id':       '',
-            'channel_name':     'Unknown Channel',
-            'category':         None,
-            'published_at':     None,
-        }
+        meta = _build_fallback_meta(youtube_id, fallback_meta)
 
     return Video.objects.create(youtube_id=youtube_id, **meta)
 

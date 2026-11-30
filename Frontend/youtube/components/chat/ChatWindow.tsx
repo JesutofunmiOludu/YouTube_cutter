@@ -294,15 +294,15 @@ const VideoChip: React.FC<{
   onClick?:   () => void
 }> = ({ userVideo, onRemove, onClick }) => (
   <div className={cn(
-    'inline-flex items-center gap-1.5 px-2.5 py-1',
+    'inline-flex items-center gap-1.5 px-2.5 py-1 min-w-0',
     'bg-primary-50 border border-primary-100',
     'rounded-full text-caption font-medium text-primary-800',
-    'max-w-[170px]',
+    'max-w-full sm:max-w-[190px]',
   )}>
     <button
       type="button"
       onClick={onClick}
-      className="inline-flex items-center gap-1.5 truncate hover:text-primary-950 transition-colors text-left"
+      className="inline-flex items-center gap-1.5 min-w-0 truncate hover:text-primary-950 transition-colors text-left"
       title={`Click to view summary & topics for ${userVideo.video.title}`}
     >
       <Video className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -330,8 +330,10 @@ export interface ChatWindowProps {
   currentUser?:   User | null
   isLoading?:     boolean
   isTyping?:      boolean
+  compact?:       boolean
   onSendMessage?: (content: string, focusVideoId?: string | null) => void
   onAddVideo?:    () => void
+  onUpgradeRequired?: () => void
   onRemoveVideo?: (userVideoId: string) => void
   onSeek?:        (seconds: number, targetVideoId?: string) => void
   className?:     string
@@ -346,8 +348,10 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
   currentUser,
   isLoading   = false,
   isTyping    = false,
+  compact     = false,
   onSendMessage,
   onAddVideo,
+  onUpgradeRequired,
   onRemoveVideo,
   onSeek,
   className,
@@ -400,10 +404,20 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
     }
   }
 
+  const isPremiumOrStaff = Boolean(
+    currentUser?.subscription_tier === 'premium' ||
+    (currentUser as any)?.is_staff ||
+    (currentUser as any)?.is_superuser ||
+    (currentUser as any)?.subscription?.plan?.name?.toLowerCase() === 'premium'
+  )
+
   const handleAddVideoClick = () => {
-    const isPrem = (currentUser as any)?.is_staff || (currentUser as any)?.is_superuser || (currentUser as any)?.subscription?.plan?.name?.toLowerCase() === 'premium'
-    if (videos.length >= 1 && !isPrem) {
-      toast.error('Multi-video chat sessions require a Premium subscription. Please upgrade to Premium.')
+    if (videos.length >= 1 && !isPremiumOrStaff) {
+      if (onUpgradeRequired) {
+        onUpgradeRequired()
+      } else {
+        toast.error('Multi-video chat sessions require a Premium subscription. Please upgrade to Premium.')
+      }
       return
     }
     onAddVideo?.()
@@ -414,54 +428,91 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
     onSeek?.(seconds, targetVideoId)
   }, [activeScope, currentVideo, onSeek])
 
+  const inputPlaceholder =
+    videos.length > 1
+      ? activeScope === 'all'
+        ? 'Ask across these videos…'
+        : `Ask about "${currentVideo?.video?.title?.slice(0, 28) || 'focused video'}"…`
+      : 'Ask something about this video…'
+
+  const showAddLocked = videos.length >= 1 && !isPremiumOrStaff
+
   return (
     <div className={cn('relative flex flex-col h-full overflow-hidden', className)}>
 
       {/* ── Session header ── */}
       <div className={cn(
-        'shrink-0 px-4 py-2.5',
-        'border-b border-[var(--color-border-tertiary)] bg-[var(--color-bg-primary)]',
-        'flex items-center justify-between gap-3 z-10',
+        'shrink-0 border-b border-[var(--color-border-tertiary)] bg-[var(--color-bg-primary)]',
+        'flex items-center justify-between gap-2 z-10',
+        compact ? 'px-2.5 py-2 gap-1.5' : 'px-3 sm:px-4 py-2 sm:py-2.5',
       )}>
-        {/* Attached video chips */}
-        <div className="flex items-center gap-2 flex-wrap flex-1 min-w-0">
-          {videos.length > 0 ? (
-            videos.map((uv, idx) => (
-              <VideoChip
-                key={uv.id}
-                userVideo={uv}
-                onClick={() => {
-                  setSelectedVideoIdx(idx)
-                  setShowDrawer((prev) => (selectedVideoIdx === idx ? !prev : true))
-                }}
-                onRemove={onRemoveVideo ? () => onRemoveVideo(uv.id) : undefined}
-              />
-            ))
+        {/* Attached video summary (compact / mobile multi-video) + horizontal chips on single-video or wide view */}
+        <div className="flex items-center gap-1.5 flex-1 min-w-0">
+          {videos.length > 1 ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowDrawer((v) => !v)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-caption font-semibold max-w-full min-w-0',
+                  'bg-primary-50 border border-primary-100 text-primary-800 hover:bg-primary-100/70 transition-colors',
+                  compact ? 'inline-flex' : 'inline-flex sm:hidden',
+                )}
+                title="Inspect attached videos & summaries"
+              >
+                <Video className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">{videos.length} videos</span>
+              </button>
+              {!compact && (
+                <div className="hidden sm:flex items-center gap-2 flex-nowrap">
+                  {videos.map((uv, idx) => (
+                    <VideoChip
+                      key={uv.id}
+                      userVideo={uv}
+                      onClick={() => {
+                        setSelectedVideoIdx(idx)
+                        setShowDrawer((prev) => (selectedVideoIdx === idx ? !prev : true))
+                      }}
+                      onRemove={onRemoveVideo ? () => onRemoveVideo(uv.id) : undefined}
+                    />
+                  ))}
+                </div>
+              )}
+            </>
+          ) : videos.length === 1 ? (
+            <VideoChip
+              userVideo={videos[0]}
+              onClick={() => {
+                setSelectedVideoIdx(0)
+                setShowDrawer((prev) => !prev)
+              }}
+            />
           ) : (
-            <p className="text-caption text-[var(--color-text-tertiary)]">
-              No videos attached to this session
+            <p className="text-caption text-[var(--color-text-tertiary)] truncate">
+              No videos attached
             </p>
           )}
         </div>
 
         {/* Action buttons */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           {videos.length > 0 && (
             <button
               type="button"
               onClick={() => setShowDrawer((v) => !v)}
               className={cn(
-                'shrink-0 flex items-center gap-1.5 px-2.5 py-1.5',
-                'text-caption font-medium rounded-md border transition-colors',
+                'shrink-0 flex items-center gap-1',
+                compact ? 'px-2 py-1 min-h-[30px]' : 'px-2.5 py-1.5 min-h-[32px]',
+                'text-caption font-medium rounded-lg border transition-colors',
                 showDrawer
                   ? 'bg-primary-50 text-primary-700 border-primary-300'
                   : 'text-[var(--color-text-secondary)] border-[var(--color-border-secondary)] hover:bg-[var(--color-bg-secondary)] hover:text-[var(--color-text-primary)]',
               )}
               title="View video summary and pick topics anytime"
             >
-              <Sparkles className="w-3.5 h-3.5 text-primary-500" />
-              <span className="hidden sm:inline">Summary & Topics</span>
-              <span className="sm:hidden">Topics</span>
+              <Sparkles className="w-3.5 h-3.5 text-primary-500 shrink-0" />
+              <span className={compact ? 'hidden' : 'hidden sm:inline'}>Summary & Topics</span>
+              <span className={compact ? 'inline' : 'sm:hidden'}>Topics</span>
               {totalCutsCount > 0 && (
                 <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-primary-100 text-primary-800">
                   {totalCutsCount}
@@ -473,26 +524,26 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
           {/* Add video button */}
           {onAddVideo && (
             <button
+              type="button"
               onClick={handleAddVideoClick}
-              title={videos.length >= 1 ? 'Multi-video chat requires a Premium subscription' : undefined}
+              title={showAddLocked ? 'Multi-video chat requires a Premium subscription' : 'Add another video to this chat'}
               className={cn(
-                'shrink-0 flex items-center gap-1.5 px-2.5 py-1.5',
-                'text-caption font-medium',
-                'border border-[var(--color-border-secondary)]',
-                'rounded-md',
-                videos.length >= 1
-                  ? 'opacity-60 bg-[var(--color-bg-secondary)] text-[var(--color-text-tertiary)] cursor-pointer'
+                'shrink-0 flex items-center gap-1',
+                compact ? 'px-2 py-1 min-h-[30px]' : 'px-2.5 py-1.5 min-h-[32px]',
+                'text-caption font-medium rounded-lg border border-[var(--color-border-secondary)]',
+                showAddLocked
+                  ? 'opacity-75 bg-[var(--color-bg-secondary)] text-[var(--color-text-tertiary)] cursor-pointer'
                   : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)] hover:text-[var(--color-text-primary)]',
                 'transition-colors duration-fast',
                 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-200',
               )}
             >
-              {videos.length >= 1 ? (
-                <Lock className="w-3.5 h-3.5 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+              {showAddLocked ? (
+                <Lock className="w-3 h-3 text-[var(--color-text-tertiary)]" aria-hidden="true" />
               ) : (
                 <Plus className="w-3.5 h-3.5" aria-hidden="true" />
               )}
-              Add video
+              <span>{compact ? 'Add' : 'Add video'}</span>
             </button>
           )}
         </div>
@@ -500,21 +551,24 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
 
       {/* ── Active Scope Selector Strip (when multiple videos attached) ── */}
       {videos.length > 1 && (
-        <div className="shrink-0 flex items-center gap-1.5 px-4 py-2 border-b border-[var(--color-border-tertiary)] bg-[var(--color-bg-secondary)] overflow-x-auto scrollbar-none z-10">
-          <span className="text-[11px] font-semibold text-[var(--color-text-tertiary)] uppercase tracking-wider shrink-0 mr-1">
+        <div className={cn(
+          'shrink-0 flex items-center gap-1.5 py-1.5 border-b border-[var(--color-border-tertiary)] bg-[var(--color-bg-secondary)] overflow-x-auto scrollbar-none z-10',
+          compact ? 'px-3' : 'px-3 sm:px-4',
+        )}>
+          <span className="text-[10px] font-semibold text-[var(--color-text-tertiary)] uppercase tracking-wider shrink-0 mr-0.5">
             Focus:
           </span>
           <button
             type="button"
             onClick={() => setActiveScope('all')}
             className={cn(
-              'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-caption font-semibold transition-all shrink-0',
+              'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-caption font-semibold transition-all shrink-0',
               activeScope === 'all'
                 ? 'bg-primary-600 text-white shadow-2xs'
                 : 'bg-[var(--color-bg-tertiary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)] hover:text-[var(--color-text-primary)] border border-[var(--color-border-tertiary)]'
             )}
           >
-            <span>🌐 All Videos (Compare)</span>
+            <span>🌐 All</span>
             <span
               className={cn(
                 'px-1.5 py-0.2 rounded-full text-[10px]',
@@ -530,24 +584,39 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
           {videos.map((uv, idx) => {
             const isActive = activeScope === uv.id
             return (
-              <button
+              <div
                 key={uv.id}
-                type="button"
-                onClick={() => {
-                  setActiveScope(uv.id)
-                  setSelectedVideoIdx(idx)
-                }}
                 className={cn(
-                  'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-caption font-medium transition-all shrink-0 max-w-[200px]',
+                  'inline-flex items-center gap-1 rounded-full transition-all shrink-0 max-w-[180px]',
                   isActive
-                    ? 'bg-primary-50 text-primary-800 border-2 border-primary-500 font-semibold shadow-2xs dark:bg-primary-950/40 dark:text-primary-300'
+                    ? 'bg-primary-50 text-primary-800 border border-primary-500 font-semibold shadow-2xs dark:bg-primary-950/40 dark:text-primary-300'
                     : 'bg-[var(--color-bg-primary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-tertiary)] border border-[var(--color-border-tertiary)]'
                 )}
-                title={`Focus specifically on: ${uv.video.title}`}
               >
-                <Video className="w-3 h-3 shrink-0" />
-                <span className="truncate">{uv.video.title}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveScope(uv.id)
+                    setSelectedVideoIdx(idx)
+                  }}
+                  className="inline-flex items-center gap-1.5 pl-2.5 pr-2 py-1 text-caption font-medium min-w-0 truncate"
+                  title={`Focus specifically on: ${uv.video.title}`}
+                >
+                  <Video className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{uv.video.title}</span>
+                </button>
+                {onRemoveVideo && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveVideo(uv.id)}
+                    aria-label={`Remove ${uv.video.title}`}
+                    title={`Remove ${uv.video.title} from chat`}
+                    className="pr-2 py-1 text-[var(--color-text-tertiary)] hover:text-red-500 transition-colors shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
             )
           })}
         </div>
@@ -618,7 +687,10 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
         role="log"
         aria-label="Chat messages"
         aria-live="polite"
-        className="flex-1 overflow-y-auto px-4 py-4 flex flex-col gap-4"
+        className={cn(
+          'flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col',
+          compact ? 'px-3 py-3 gap-3' : 'px-3 sm:px-4 py-3 sm:py-4 gap-4',
+        )}
       >
         {messages.length === 0 && !isLoading ? (
           videos.length > 0 ? (
@@ -646,6 +718,7 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
                 key={msg.id}
                 message={msg}
                 user={currentUser}
+                compact={compact}
                 onSeek={handleSeekVideo}
               />
             ))}
@@ -677,15 +750,16 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
                 </div>
               </div>
             )}
-            {isTyping && <TypingIndicator />}
+            {isTyping && <TypingIndicator compact={compact} />}
           </>
         )}
       </div>
 
       {/* ── Input area ── */}
       <div className={cn(
-        'shrink-0 px-4 py-3',
-        'border-t border-[var(--color-border-tertiary)] bg-[var(--color-bg-primary)]',
+        'shrink-0 border-t border-[var(--color-border-tertiary)] bg-[var(--color-bg-primary)]',
+        compact ? 'px-3 py-2.5' : 'px-3 sm:px-4 py-2.5 sm:py-3',
+        'pb-[max(0.625rem,env(safe-area-inset-bottom))]',
       )}>
         <div className={cn(
           'flex items-end gap-2',
@@ -701,13 +775,14 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Ask something about these videos…"
+            placeholder={inputPlaceholder}
+            enterKeyHint="send"
             rows={1}
             disabled={isLoading}
             aria-label="Message input"
             className={cn(
               'flex-1 bg-transparent border-none outline-none resize-none',
-              'text-body-sm text-[var(--color-text-primary)]',
+              'text-base sm:text-body-sm leading-snug text-[var(--color-text-primary)]',
               'placeholder:text-[var(--color-text-tertiary)]',
               'max-h-32 overflow-y-auto',
               'disabled:opacity-50 disabled:cursor-not-allowed',
@@ -722,12 +797,12 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
             size="sm"
             disabled={!canSend}
             onClick={handleSend}
-            className="shrink-0 mb-0.5"
+            className="shrink-0 mb-0.5 w-9 h-9 sm:w-8 sm:h-8"
           />
         </div>
 
-        <p className="text-caption text-[var(--color-text-tertiary)] mt-1.5 px-1">
-          Press Enter to send · Shift+Enter for new line
+        <p className="hidden sm:block text-caption text-[var(--color-text-tertiary)] mt-1.5 px-1 truncate">
+          {compact ? 'Enter to send · Shift+Enter for new line' : 'Press Enter to send · Shift+Enter for new line'}
         </p>
       </div>
     </div>
