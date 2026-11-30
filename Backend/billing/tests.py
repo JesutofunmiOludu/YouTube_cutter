@@ -163,7 +163,7 @@ class SubscriptionModelAndCreditsTests(TestCase):
         self.assertFalse(UsageService.is_premium(self.user))
 
     def test_is_recurring_false_for_fixed_term_providers(self):
-        """Non-Stripe or missing provider_subscription_id should report is_recurring=False."""
+        """Non-Stripe or Stripe without provider_subscription_id should report is_recurring=False."""
         yearly = SubscriptionPlan.objects.get(name='premium', billing_cycle='yearly')
         now = timezone.now()
         paystack_sub = Subscription.objects.create(
@@ -176,6 +176,67 @@ class SubscriptionModelAndCreditsTests(TestCase):
             current_period_end=now + timedelta(days=365),
         )
         self.assertFalse(paystack_sub.is_recurring)
+
+        stripe_none_sub = Subscription.objects.create(
+            user=self.user,
+            plan=yearly,
+            status=Subscription.Status.ACTIVE,
+            payment_provider=Subscription.PaymentProvider.STRIPE,
+            provider_subscription_id=None,
+            current_period_start=now,
+            current_period_end=now + timedelta(days=365),
+        )
+        self.assertFalse(stripe_none_sub.is_recurring)
+
+        stripe_empty_sub = Subscription(
+            user=self.user,
+            plan=yearly,
+            status=Subscription.Status.ACTIVE,
+            payment_provider=Subscription.PaymentProvider.STRIPE,
+            provider_subscription_id='',
+            current_period_start=now,
+            current_period_end=now + timedelta(days=365),
+        )
+        self.assertFalse(stripe_empty_sub.is_recurring)
+
+    def test_ensure_monthly_credits_noop_when_reset_none_or_future(self):
+        """ensure_monthly_credits must no-op without write locks when credits_reset_at is None or future."""
+        yearly = SubscriptionPlan.objects.get(name='premium', billing_cycle='yearly')
+        now = timezone.now()
+        sub = Subscription.objects.create(
+            user=self.user,
+            plan=yearly,
+            status=Subscription.Status.ACTIVE,
+            payment_provider=Subscription.PaymentProvider.STRIPE,
+            provider_subscription_id='sub_noop_1',
+            current_period_start=now,
+            current_period_end=now + timedelta(days=365),
+            credits_reset_at=None,
+        )
+        self.user.credits_balance = 20
+        self.user.save(update_fields=['credits_balance'])
+
+        with self.assertNumQueries(1):
+            self.assertEqual(UsageService.ensure_monthly_credits(self.user), 20)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credits_balance, 20)
+
+        # Future reset date: deducting credits and re-checking must not prematurely restore credits
+        future_reset = now + timedelta(days=15)
+        sub.credits_reset_at = future_reset
+        sub.save(update_fields=['credits_reset_at'])
+        self.user.credits_balance = 100
+        self.user.save(update_fields=['credits_balance'])
+
+        remaining = UsageService.check_and_deduct_credits(self.user, 3, 'deep_research')
+        self.assertEqual(remaining, 97)
+
+        with self.assertNumQueries(1):
+            self.assertEqual(UsageService.ensure_monthly_credits(self.user), 97)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credits_balance, 97)
+        sub.refresh_from_db()
+        self.assertEqual(sub.credits_reset_at, future_reset)
 
     def test_ensure_monthly_credits_yearly_catchup_and_no_lowering(self):
         """Yearly sub lazily sets credits_balance=max(balance, 100) and advances credits_reset_at."""
@@ -275,6 +336,16 @@ class SubscriptionModelAndCreditsTests(TestCase):
         me_resp = self.client.get(reverse('auth-me'))
         self.assertEqual(me_resp.status_code, 200)
         self.assertEqual(me_resp.data['credits_balance'], 100)
+
+        # 3b. HEAD /api/auth/me/ also lazily tops up to 100
+        self.user.credits_balance = 14
+        self.user.save(update_fields=['credits_balance'])
+        sub.credits_reset_at = now - timedelta(days=1)
+        sub.save(update_fields=['credits_reset_at'])
+        head_resp = self.client.head(reverse('auth-me'))
+        self.assertEqual(head_resp.status_code, 200)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credits_balance, 100)
 
         # 4. PATCH /api/auth/me/ does not invoke ensure_monthly_credits
         with patch.object(UsageService, 'ensure_monthly_credits') as mock_ensure:

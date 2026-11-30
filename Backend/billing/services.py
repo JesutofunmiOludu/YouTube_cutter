@@ -116,11 +116,20 @@ class UsageService:
         UserModel = get_user_model()
         now = timezone.now()
 
+        has_due_reset = Subscription.objects.filter(
+            user_id=user.pk,
+            status=Subscription.Status.ACTIVE,
+            current_period_end__gt=now,
+            credits_reset_at__isnull=False,
+            credits_reset_at__lte=now,
+        ).exists()
+        if not has_due_reset:
+            return getattr(user, 'credits_balance', 0)
+
         with transaction.atomic():
             db_user = UserModel.objects.select_for_update().get(pk=user.pk)
             sub = (
                 Subscription.objects.select_for_update()
-                .select_related('plan')
                 .filter(
                     user=db_user,
                     status=Subscription.Status.ACTIVE,
@@ -140,7 +149,8 @@ class UsageService:
                 if replenished:
                     sub.credits_reset_at = reset_at
                     sub.save(update_fields=['credits_reset_at'])
-                    new_balance = max(db_user.credits_balance, sub.plan.monthly_credits_allowance)
+                    allowance = sub.plan.monthly_credits_allowance
+                    new_balance = max(db_user.credits_balance, allowance)
                     if new_balance != db_user.credits_balance:
                         db_user.credits_balance = new_balance
                         db_user.save(update_fields=['credits_balance'])
