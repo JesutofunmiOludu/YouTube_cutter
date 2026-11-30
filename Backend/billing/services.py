@@ -19,6 +19,7 @@ credits = UsageService.get_user_credits(request.user)
 """
 from __future__ import annotations
 
+from datetime import timedelta
 import logging
 from typing import TYPE_CHECKING
 
@@ -56,24 +57,41 @@ class UsageService:
 
     @staticmethod
     def is_premium(user) -> bool:
-        """Return True if the user has an active premium subscription with cache."""
+        """Return True if the user has an active unexpired premium subscription."""
         if not user or not user.is_authenticated:
             return False
         if getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False):
             return True
+
         cache_key = f"user_is_premium:{user.pk}"
+        now = timezone.now()
         cached = cache.get(cache_key)
-        if cached is not None:
-            return cached
+        if cached is False:
+            return False
+        if isinstance(cached, (tuple, list)) and len(cached) == 2 and cached[0] is True:
+            if now.timestamp() < cached[1]:
+                return True
+            cache.delete(cache_key)
 
         from billing.models import Subscription
-        is_prem = Subscription.objects.filter(
-            user=user,
-            status=Subscription.Status.ACTIVE,
-            plan__name__iexact='premium',
-        ).exists()
-        cache.set(cache_key, is_prem, timeout=300) # 5 min cache
-        return is_prem
+        active_sub = (
+            Subscription.objects.filter(
+                user=user,
+                status=Subscription.Status.ACTIVE,
+                plan__name__iexact='premium',
+                current_period_end__gt=now,
+            )
+            .order_by('-current_period_end')
+            .first()
+        )
+        if active_sub is not None:
+            period_end_ts = active_sub.current_period_end.timestamp()
+            ttl = min(300, max(1, int(period_end_ts - now.timestamp())))
+            cache.set(cache_key, (True, period_end_ts), timeout=ttl)
+            return True
+
+        cache.set(cache_key, False, timeout=300)
+        return False
 
     @staticmethod
     def invalidate_premium_cache(user_or_pk) -> None:
@@ -81,6 +99,54 @@ class UsageService:
         pk = getattr(user_or_pk, 'pk', user_or_pk)
         if pk:
             cache.delete(f"user_is_premium:{pk}")
+
+    @staticmethod
+    def ensure_monthly_credits(user) -> int:
+        """
+        Lazily top up monthly AI credits for an active unexpired subscription.
+        Advances credits_reset_at in 30-day steps while <= min(now, current_period_end)
+        and sets credits_balance = max(credits_balance, plan.monthly_credits_allowance).
+        """
+        if not user or not getattr(user, 'is_authenticated', False):
+            return 0
+
+        from django.contrib.auth import get_user_model
+        from billing.models import Subscription
+
+        UserModel = get_user_model()
+        now = timezone.now()
+
+        with transaction.atomic():
+            db_user = UserModel.objects.select_for_update().get(pk=user.pk)
+            sub = (
+                Subscription.objects.select_for_update()
+                .select_related('plan')
+                .filter(
+                    user=db_user,
+                    status=Subscription.Status.ACTIVE,
+                    current_period_end__gt=now,
+                )
+                .order_by('-current_period_end')
+                .first()
+            )
+            if sub and sub.credits_reset_at is not None:
+                deadline = min(now, sub.current_period_end)
+                reset_at = sub.credits_reset_at
+                replenished = False
+                while reset_at <= deadline:
+                    reset_at += timedelta(days=30)
+                    replenished = True
+
+                if replenished:
+                    sub.credits_reset_at = reset_at
+                    sub.save(update_fields=['credits_reset_at'])
+                    new_balance = max(db_user.credits_balance, sub.plan.monthly_credits_allowance)
+                    if new_balance != db_user.credits_balance:
+                        db_user.credits_balance = new_balance
+                        db_user.save(update_fields=['credits_balance'])
+
+            user.credits_balance = db_user.credits_balance
+            return db_user.credits_balance
 
     @staticmethod
     def get_plan_limits(user) -> dict[str, int]:
@@ -108,6 +174,7 @@ class UsageService:
         UserModel = get_user_model()
 
         with transaction.atomic():
+            UsageService.ensure_monthly_credits(user)
             db_user = UserModel.objects.select_for_update().get(pk=user.pk)
             if db_user.credits_balance < amount:
                 raise PermissionDenied(
@@ -116,6 +183,7 @@ class UsageService:
                 )
             db_user.credits_balance = db_user.credits_balance - amount
             db_user.save(update_fields=['credits_balance'])
+            user.credits_balance = db_user.credits_balance
 
             # Record usage log
             today = timezone.now().date()

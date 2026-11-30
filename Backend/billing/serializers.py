@@ -9,6 +9,7 @@ class SubscriptionPlanSerializer(serializers.ModelSerializer):
             'id', 'name', 'description',
             'price_usd', 'price_ngn', 'billing_cycle',
             'max_searches_per_day', 'max_cuts_per_month', 'max_transcriptions_per_month',
+            'monthly_credits_allowance',
             'can_deep_research', 'can_multi_video_chat',
             'can_batch_download', 'can_server_storage', 'has_priority_processing',
         )
@@ -23,14 +24,15 @@ class PaymentSerializer(serializers.ModelSerializer):
 
 
 class SubscriptionSerializer(serializers.ModelSerializer):
-    plan     = SubscriptionPlanSerializer(read_only=True)
-    payments = PaymentSerializer(many=True, read_only=True)
+    plan         = SubscriptionPlanSerializer(read_only=True)
+    payments     = PaymentSerializer(many=True, read_only=True)
+    is_recurring = serializers.BooleanField(read_only=True)
 
     class Meta:
         model  = Subscription
         fields = (
-            'id', 'plan', 'status', 'payment_provider',
-            'current_period_start', 'current_period_end',
+            'id', 'plan', 'status', 'payment_provider', 'is_recurring',
+            'current_period_start', 'current_period_end', 'credits_reset_at',
             'cancelled_at', 'created_at', 'updated_at', 'payments',
         )
         read_only_fields = fields

@@ -15,7 +15,7 @@ class SubscriptionPlan(models.Model):
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    name = models.CharField(max_length=50, unique=True, help_text="free, premium")
+    name = models.CharField(max_length=50, help_text="free, premium")
     description = models.TextField(blank=True, null=True)
     price_usd = models.DecimalField(max_digits=10, decimal_places=2, help_text="Monthly price in USD")
     price_ngn = models.DecimalField(max_digits=12, decimal_places=2, help_text="Monthly price in NGN")
@@ -38,6 +38,12 @@ class SubscriptionPlan(models.Model):
 
     class Meta:
         db_table = "subscription_plan"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["name", "billing_cycle"],
+                name="uniq_subscription_plan_name_cycle",
+            ),
+        ]
 
     def __str__(self):
         return self.name
@@ -89,6 +95,11 @@ class Subscription(models.Model):
     current_period_start = models.DateTimeField()
     current_period_end = models.DateTimeField()
     cancelled_at = models.DateTimeField(null=True, blank=True)
+    credits_reset_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Next lazy monthly credit top-up timestamp",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -104,6 +115,14 @@ class Subscription(models.Model):
 
     def __str__(self):
         return f"{self.user.email} — {self.plan.name} ({self.status})"
+
+    @property
+    def is_recurring(self) -> bool:
+        """Return True when backed by an auto-renewing Stripe subscription."""
+        return (
+            self.payment_provider == self.PaymentProvider.STRIPE
+            and bool(self.provider_subscription_id)
+        )
 
     def save(self, *args, **kwargs):
         super().save(*args, **kwargs)

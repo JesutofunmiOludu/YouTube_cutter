@@ -180,6 +180,9 @@ class MeView(generics.RetrieveUpdateAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_object(self):
+        if self.request.method in ('GET', 'HEAD'):
+            from billing.services import UsageService
+            UsageService.ensure_monthly_credits(self.request.user)
         return self.request.user
 
     # Disallow full PUT — only partial updates

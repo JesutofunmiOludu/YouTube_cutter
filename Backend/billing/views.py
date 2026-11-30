@@ -91,9 +91,10 @@ class CreditsBalanceView(APIView):
 
     def get(self, request):
         user = request.user
+        balance = UsageService.ensure_monthly_credits(user)
         is_prem = UsageService.is_premium(user)
         return Response({
-            'credits_balance': getattr(user, 'credits_balance', 0),
+            'credits_balance': balance,
             'subscription_tier': 'premium' if is_prem else 'free',
             'monthly_allowance': 100 if is_prem else 10,
         })
