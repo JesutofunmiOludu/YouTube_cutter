@@ -5,15 +5,18 @@ Unit tests for credit deductions, freemium limits, cached queries, and billing e
 """
 from datetime import timedelta
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
 from django.db import IntegrityError
-from django.test import TestCase
+from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+import requests
 from rest_framework.test import APIClient
 
 from billing.models import SubscriptionPlan, Subscription, UsageSummary
@@ -352,3 +355,181 @@ class SubscriptionModelAndCreditsTests(TestCase):
             patch_resp = self.client.patch(reverse('auth-me'), {'first_name': 'Updated'}, format='json')
             self.assertEqual(patch_resp.status_code, 200)
             mock_ensure.assert_not_called()
+
+
+class GeoRoutingTests(TestCase):
+
+    def setUp(self):
+        cache.clear()
+        self.factory = RequestFactory()
+        self.user = User.objects.create_user(
+            email='geo@vidmind.ai',
+            password='password123',
+            first_name='Geo',
+            last_name='User',
+        )
+
+    def test_settings_billing_defaults_exist(self):
+        for attr in (
+            'STRIPE_SECRET_KEY',
+            'STRIPE_WEBHOOK_SECRET',
+            'PAYSTACK_SECRET_KEY',
+            'FLUTTERWAVE_SECRET_KEY',
+            'FLUTTERWAVE_WEBHOOK_HASH',
+            'BILLING_DEFAULT_COUNTRY',
+            'BILLING_TRUST_CLOUDFLARE_HEADERS',
+            'BILLING_ALLOW_SIMULATED_CHECKOUT',
+        ):
+            self.assertTrue(hasattr(settings, attr), f'Missing setting: {attr}')
+        self.assertEqual(settings.BILLING_DEFAULT_COUNTRY, 'US')
+
+    def test_get_routing_for_country(self):
+        from billing.geo import AFRICAN_NON_NG_COUNTRIES, get_routing_for_country
+
+        self.assertNotIn('NG', AFRICAN_NON_NG_COUNTRIES)
+
+        ng = get_routing_for_country('NG')
+        self.assertEqual(ng.country_code, 'NG')
+        self.assertEqual(ng.provider, 'paystack')
+        self.assertEqual(ng.currency, 'NGN')
+        self.assertEqual(ng.price_field, 'price_ngn')
+        self.assertFalse(ng.is_recurring)
+
+        for code in ('KE', 'GH', 'ZA'):
+            rc = get_routing_for_country(code)
+            self.assertEqual(rc.country_code, code)
+            self.assertEqual(rc.provider, 'flutterwave')
+            self.assertEqual(rc.currency, 'USD')
+            self.assertEqual(rc.price_field, 'price_usd')
+            self.assertFalse(rc.is_recurring)
+
+        for code in ('US', 'GB'):
+            rc = get_routing_for_country(code)
+            self.assertEqual(rc.country_code, code)
+            self.assertEqual(rc.provider, 'stripe')
+            self.assertEqual(rc.currency, 'USD')
+            self.assertEqual(rc.price_field, 'price_usd')
+            self.assertTrue(rc.is_recurring)
+
+    @override_settings(DEBUG=False, BILLING_TRUST_CLOUDFLARE_HEADERS=True, BILLING_DEFAULT_COUNTRY='US')
+    def test_cloudflare_header_trusted_and_ignored_special_codes(self):
+        from billing.geo import resolve_visitor_country
+
+        req = self.factory.get('/api/billing/context/', HTTP_CF_IPCOUNTRY='ng', REMOTE_ADDR='127.0.0.1')
+        self.assertEqual(resolve_visitor_country(req, user=self.user), ('NG', True))
+
+        for ignored in ('XX', 'T1', 'A1', 'A2'):
+            req_ignored = self.factory.get(
+                '/api/billing/context/',
+                HTTP_CF_IPCOUNTRY=ignored,
+                REMOTE_ADDR='127.0.0.1',
+            )
+            self.assertEqual(resolve_visitor_country(req_ignored, user=self.user), ('US', False))
+
+    @override_settings(DEBUG=False, BILLING_TRUST_CLOUDFLARE_HEADERS=False, BILLING_DEFAULT_COUNTRY='US')
+    def test_forged_headers_ignored_when_cloudflare_not_trusted(self):
+        from billing.geo import resolve_visitor_country
+
+        req = self.factory.get(
+            '/api/billing/context/',
+            HTTP_CF_IPCOUNTRY='NG',
+            HTTP_CF_CONNECTING_IP='197.210.0.1',
+            HTTP_X_VERCEL_IP_COUNTRY='NG',
+            HTTP_X_COUNTRY_CODE='NG',
+            HTTP_X_FORWARDED_FOR='197.210.0.1',
+            REMOTE_ADDR='127.0.0.1',
+        )
+        self.assertEqual(resolve_visitor_country(req, user=self.user), ('US', False))
+
+    @override_settings(DEBUG=False, BILLING_TRUST_CLOUDFLARE_HEADERS=True, BILLING_DEFAULT_COUNTRY='US')
+    @patch('billing.geo.requests.get')
+    def test_public_ip_cf_connecting_ip_lookup_and_cache(self, mock_get):
+        from billing.geo import resolve_visitor_country
+
+        resp = Mock(status_code=200, text='KE\n')
+        mock_get.return_value = resp
+
+        req = self.factory.get(
+            '/api/billing/context/',
+            HTTP_CF_CONNECTING_IP='197.210.0.1',
+            REMOTE_ADDR='127.0.0.1',
+        )
+        self.assertEqual(resolve_visitor_country(req, user=self.user), ('KE', True))
+        mock_get.assert_called_once_with('https://ipapi.co/197.210.0.1/country/', timeout=1.5)
+        self.assertEqual(cache.get('billing_geo:197.210.0.1'), 'KE')
+
+        # Second call hits cache
+        self.assertEqual(resolve_visitor_country(req, user=self.user), ('KE', True))
+        self.assertEqual(mock_get.call_count, 1)
+
+    @override_settings(DEBUG=False, BILLING_TRUST_CLOUDFLARE_HEADERS=False, BILLING_DEFAULT_COUNTRY='US')
+    @patch('billing.geo.requests.get')
+    def test_public_ip_remote_addr_lookup_and_silent_failure(self, mock_get):
+        from billing.geo import resolve_visitor_country
+
+        mock_get.return_value = Mock(status_code=200, text='GB')
+        req = self.factory.get('/api/billing/context/', REMOTE_ADDR='8.8.8.8')
+        self.assertEqual(resolve_visitor_country(req, user=self.user), ('GB', True))
+        mock_get.assert_called_once_with('https://ipapi.co/8.8.8.8/country/', timeout=1.5)
+        self.assertEqual(cache.get('billing_geo:8.8.8.8'), 'GB')
+
+        # Network error silently falls back to user/default without caching
+        cache.clear()
+        mock_get.side_effect = requests.RequestException('timeout')
+        self.assertEqual(resolve_visitor_country(req, user=self.user), ('US', False))
+        self.assertIsNone(cache.get('billing_geo:8.8.8.8'))
+
+    @override_settings(DEBUG=True, BILLING_TRUST_CLOUDFLARE_HEADERS=True, BILLING_DEFAULT_COUNTRY='US')
+    def test_debug_override_country_works_and_is_never_persisted(self):
+        from billing.geo import maybe_persist_user_country, resolve_visitor_country
+
+        req = self.factory.get('/api/billing/context/', HTTP_CF_IPCOUNTRY='GB', REMOTE_ADDR='127.0.0.1')
+        country, from_trusted = resolve_visitor_country(req, user=self.user, override_country='NG')
+        self.assertEqual((country, from_trusted), ('NG', False))
+
+        maybe_persist_user_country(self.user, country, from_trusted)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.country_code, '')
+
+        # Invalid override is ignored
+        self.assertEqual(
+            resolve_visitor_country(req, user=self.user, override_country='USA'),
+            ('GB', True),
+        )
+        self.assertEqual(
+            resolve_visitor_country(req, user=self.user, override_country='XX'),
+            ('GB', True),
+        )
+
+    @override_settings(DEBUG=False, BILLING_TRUST_CLOUDFLARE_HEADERS=False, BILLING_DEFAULT_COUNTRY='US')
+    def test_override_country_ignored_when_debug_false(self):
+        from billing.geo import resolve_visitor_country
+
+        req = self.factory.get('/api/billing/context/', REMOTE_ADDR='127.0.0.1')
+        self.assertEqual(
+            resolve_visitor_country(req, user=self.user, override_country='NG'),
+            ('US', False),
+        )
+
+    @override_settings(DEBUG=False, BILLING_TRUST_CLOUDFLARE_HEADERS=False, BILLING_DEFAULT_COUNTRY='US')
+    def test_user_country_fallback_and_maybe_persist_user_country(self):
+        from billing.geo import maybe_persist_user_country, resolve_visitor_country
+
+        req = self.factory.get('/api/billing/context/', REMOTE_ADDR='127.0.0.1')
+
+        # Blank user country falls back to default
+        self.assertEqual(resolve_visitor_country(req, user=self.user), ('US', False))
+
+        # Anonymous user does not persist
+        maybe_persist_user_country(AnonymousUser(), 'NG', True)
+
+        # Trusted network persists once when blank
+        maybe_persist_user_country(self.user, 'NG', True)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.country_code, 'NG')
+        self.assertEqual(resolve_visitor_country(req, user=self.user), ('NG', False))
+
+        # Subsequent trusted network country does not overwrite existing user.country_code
+        maybe_persist_user_country(self.user, 'GH', True)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.country_code, 'NG')

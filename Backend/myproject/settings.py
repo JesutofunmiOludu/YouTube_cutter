@@ -241,3 +241,13 @@ PASSWORD_RESET_TIMEOUT = 86400
 YOUTUBE_API_KEY        = config('YOUTUBE_API_KEY', default='')
 GEMINI_API_KEY         = config('GEMINI_AI_API', default='')
 GOOGLE_OAUTH_CLIENT_ID = config('GOOGLE_OAUTH_CLIENT_ID', default='')
+
+# ── Billing & Geo Routing ──────────────────────────────────
+STRIPE_SECRET_KEY                = config('STRIPE_SECRET_KEY', default='')
+STRIPE_WEBHOOK_SECRET            = config('STRIPE_WEBHOOK_SECRET', default='')
+PAYSTACK_SECRET_KEY              = config('PAYSTACK_SECRET_KEY', default='')
+FLUTTERWAVE_SECRET_KEY           = config('FLUTTERWAVE_SECRET_KEY', default='')
+FLUTTERWAVE_WEBHOOK_HASH         = config('FLUTTERWAVE_WEBHOOK_HASH', default='')
+BILLING_DEFAULT_COUNTRY          = config('BILLING_DEFAULT_COUNTRY', default='US')
+BILLING_TRUST_CLOUDFLARE_HEADERS = config('BILLING_TRUST_CLOUDFLARE_HEADERS', default=not DEBUG, cast=bool)
+BILLING_ALLOW_SIMULATED_CHECKOUT = config('BILLING_ALLOW_SIMULATED_CHECKOUT', default=DEBUG, cast=bool)
