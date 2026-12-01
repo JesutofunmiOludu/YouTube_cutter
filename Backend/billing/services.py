@@ -376,17 +376,15 @@ class BillingService:
 
         sub_id = (provider_subscription_id or '').strip()
         if sub_id:
-            row = (
+            return (
                 Subscription.objects.filter(provider_subscription_id=sub_id)
                 .values_list('id', 'user_id')
                 .first()
             )
-            if row:
-                return row
 
         cust_id = (provider_customer_id or '').strip()
-        if cust_id:
-            row = (
+        if not sub_id and cust_id:
+            return (
                 Subscription.objects.filter(
                     payment_provider=Subscription.PaymentProvider.STRIPE,
                     provider_customer_id=cust_id,
@@ -395,8 +393,6 @@ class BillingService:
                 .values_list('id', 'user_id')
                 .first()
             )
-            if row:
-                return row
         return None
 
     @staticmethod
@@ -487,9 +483,12 @@ class BillingService:
                 .filter(provider_payment_id=payment_id)
                 .first()
             )
-            if existing_payment and existing_payment.status == Payment.Status.SUCCEEDED:
-                user.credits_balance = db_user.credits_balance
-                return existing_payment.subscription, False
+            if existing_payment:
+                if existing_payment.user_id != db_user.pk:
+                    raise ValueError('Payment id belongs to a different user.')
+                if existing_payment.status == Payment.Status.SUCCEEDED:
+                    user.credits_balance = db_user.credits_balance
+                    return existing_payment.subscription, False
 
             now = timezone.now()
             start_at = period_start or now
@@ -621,6 +620,13 @@ class BillingService:
                 .select_related('plan')
                 .get(pk=sub_id)
             )
+            if sub.status == Subscription.Status.CANCELLED:
+                logger.warning(
+                    'Stripe renewal ignored: subscription is cancelled (sub=%s)',
+                    sub.provider_subscription_id or sub.pk,
+                )
+                return None, False
+
             now = timezone.now()
             term_delta = timedelta(days=365 if sub.plan.billing_cycle == 'yearly' else 30)
             new_end = period_end or (max(now, sub.current_period_end) + term_delta)

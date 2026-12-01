@@ -2257,6 +2257,132 @@ class BillingEndpointsTests(TestCase):
             )
             self.assertEqual(mismatch_resp.status_code, 400)
 
+    @override_settings(
+        DEBUG=False,
+        STRIPE_SECRET_KEY='sk_test_stripe',
+        STRIPE_WEBHOOK_SECRET='whsec_test_secret',
+    )
+    def test_billing_service_stripe_safety_and_cross_user_guards(self):
+        from billing.services import BillingService
+
+        # (a) Out-of-order Stripe webhooks with unknown sub_new + existing cus_shared must not mutate sub_old
+        old_sub, created = BillingService.activate_or_extend_subscription(
+            user=self.user,
+            plan=self.monthly_plan,
+            provider='stripe',
+            provider_payment_id='pay_old_1',
+            amount=Decimal('12.00'),
+            currency='USD',
+            provider_subscription_id='sub_old',
+            provider_customer_id='cus_shared',
+        )
+        self.assertTrue(created)
+        old_end = old_sub.current_period_end
+
+        wh_url = reverse('billing-webhook', kwargs={'provider': 'stripe'})
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        now_ts = int(time.time())
+
+        for payload in (
+            {
+                'type': 'invoice.payment_succeeded',
+                'data': {
+                    'object': {
+                        'id': 'in_out_of_order_1',
+                        'billing_reason': 'subscription_cycle',
+                        'amount_paid': 1200,
+                        'currency': 'usd',
+                        'customer': 'cus_shared',
+                        'subscription': 'sub_new',
+                        'lines': {'data': [{'period': {'end': now_ts + 86400 * 60}}]},
+                    },
+                },
+            },
+            {
+                'type': 'invoice.payment_failed',
+                'data': {
+                    'object': {
+                        'id': 'in_out_of_order_fail_1',
+                        'amount_due': 1200,
+                        'currency': 'usd',
+                        'customer': 'cus_shared',
+                        'subscription': 'sub_new',
+                    },
+                },
+            },
+            {
+                'type': 'customer.subscription.deleted',
+                'data': {
+                    'object': {
+                        'id': 'sub_new',
+                        'customer': 'cus_shared',
+                        'current_period_end': now_ts + 86400 * 30,
+                    },
+                },
+            },
+        ):
+            body = json.dumps(payload).encode('utf-8')
+            resp = csrf_client.post(
+                wh_url,
+                data=body,
+                content_type='application/json',
+                HTTP_STRIPE_SIGNATURE=self._sign_stripe(body, now_ts),
+            )
+            self.assertEqual(resp.status_code, 200)
+
+        old_sub.refresh_from_db()
+        self.assertEqual(old_sub.status, Subscription.Status.ACTIVE)
+        self.assertEqual(old_sub.current_period_end, old_end)
+        self.assertFalse(Payment.objects.filter(provider_payment_id='in_out_of_order_1').exists())
+
+        # (b) Duplicate provider_payment_id belonging to another user raises ValueError
+        with self.assertRaises(ValueError):
+            BillingService.activate_or_extend_subscription(
+                user=self.other_user,
+                plan=self.monthly_plan,
+                provider='stripe',
+                provider_payment_id='pay_old_1',
+                amount=Decimal('12.00'),
+                currency='USD',
+                provider_subscription_id='sub_other_1',
+                provider_customer_id='cus_other_1',
+            )
+        self.assertFalse(Subscription.objects.filter(user=self.other_user).exists())
+
+        # (c) apply_stripe_renewal transitions PAST_DUE -> ACTIVE, but never resurrects CANCELLED
+        BillingService.mark_past_due(provider_subscription_id='sub_old')
+        old_sub.refresh_from_db()
+        self.assertEqual(old_sub.status, Subscription.Status.PAST_DUE)
+
+        renewed_sub, renewed_created = BillingService.apply_stripe_renewal(
+            provider_subscription_id='sub_old',
+            provider_payment_id='in_past_due_recovered_1',
+            amount=Decimal('12.00'),
+            currency='USD',
+            period_end=timezone.now() + timedelta(days=45),
+        )
+        self.assertTrue(renewed_created)
+        self.assertEqual(renewed_sub.status, Subscription.Status.ACTIVE)
+
+        BillingService.mark_cancelled(provider_subscription_id='sub_old')
+        old_sub.refresh_from_db()
+        self.assertEqual(old_sub.status, Subscription.Status.CANCELLED)
+
+        late_sub, late_created = BillingService.apply_stripe_renewal(
+            provider_subscription_id='sub_old',
+            provider_payment_id='in_after_cancel_1',
+            amount=Decimal('12.00'),
+            currency='USD',
+            period_end=timezone.now() + timedelta(days=75),
+        )
+        self.assertIsNone(late_sub)
+        self.assertFalse(late_created)
+        old_sub.refresh_from_db()
+        self.assertEqual(old_sub.status, Subscription.Status.CANCELLED)
+        self.assertFalse(Payment.objects.filter(provider_payment_id='in_after_cancel_1').exists())
+        self.assertFalse(UsageService.is_premium(self.user))
+
+
 
 
 
