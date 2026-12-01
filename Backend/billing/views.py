@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from decimal import Decimal
 import logging
 import uuid
@@ -217,6 +218,12 @@ class CheckoutView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        if not isinstance(request.data, Mapping):
+            return Response(
+                {'detail': 'Request body must be a JSON object.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         if not getattr(request.user, 'is_verified', False):
             return Response(
                 {'detail': 'Please verify your email address before upgrading.'},
@@ -279,6 +286,12 @@ class VerifyPaymentView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        if not isinstance(request.data, Mapping):
+            return Response(
+                {'detail': 'Request body must be a JSON object.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         provider = str(request.data.get('provider') or '').strip().lower()
         if provider not in _PROVIDER_SPECS:
             return Response(
@@ -356,18 +369,21 @@ class VerifyPaymentView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        sub, created = BillingService.activate_or_extend_subscription(
-            user=request.user,
-            plan=plan,
-            provider=provider,
-            provider_payment_id=verified['provider_payment_id'],
-            amount=verified['amount'],
-            currency=verified['currency'],
-            period_end=verified.get('period_end'),
-            provider_subscription_id=verified.get('provider_subscription_id'),
-            provider_customer_id=verified.get('provider_customer_id'),
-            raw_metadata=verified.get('raw_metadata'),
-        )
+        try:
+            sub, created = BillingService.activate_or_extend_subscription(
+                user=request.user,
+                plan=plan,
+                provider=provider,
+                provider_payment_id=verified['provider_payment_id'],
+                amount=verified['amount'],
+                currency=verified['currency'],
+                period_end=verified.get('period_end'),
+                provider_subscription_id=verified.get('provider_subscription_id'),
+                provider_customer_id=verified.get('provider_customer_id'),
+                raw_metadata=verified.get('raw_metadata'),
+            )
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         request.user.refresh_from_db(fields=['credits_balance'])
         return Response({
             'subscription': SubscriptionSerializer(sub).data,
@@ -437,54 +453,57 @@ class WebhookView(APIView):
             return Response({'status': 'ignored'}, status=status.HTTP_200_OK)
 
         event_type = event.get('event_type')
-        if event_type == 'payment_succeeded':
-            user = _resolve_user_by_id(event.get('user_id'))
-            plan = _resolve_plan_from_verified(event.get('plan_id'), None)
-            if user is None or plan is None:
-                logger.warning(
-                    'Webhook payment_succeeded missing user or plan metadata: %s',
-                    event.get('provider_payment_id'),
-                )
-                return Response({'status': 'ignored'}, status=status.HTTP_200_OK)
+        try:
+            if event_type == 'payment_succeeded':
+                user = _resolve_user_by_id(event.get('user_id'))
+                plan = _resolve_plan_from_verified(event.get('plan_id'), None)
+                if user is None or plan is None:
+                    logger.warning(
+                        'Webhook payment_succeeded missing user or plan metadata: %s',
+                        event.get('provider_payment_id'),
+                    )
+                    return Response({'status': 'ignored'}, status=status.HTTP_200_OK)
 
-            if not _payment_matches_plan(event.get('amount'), event.get('currency'), plan, normalized_provider):
-                return Response(
-                    {'detail': 'Webhook payment amount or currency mismatch.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+                if not _payment_matches_plan(event.get('amount'), event.get('currency'), plan, normalized_provider):
+                    return Response(
+                        {'detail': 'Webhook payment amount or currency mismatch.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
-            BillingService.activate_or_extend_subscription(
-                user=user,
-                plan=plan,
-                provider=normalized_provider,
-                provider_payment_id=event['provider_payment_id'],
-                amount=event['amount'],
-                currency=event['currency'],
-                period_end=event.get('period_end'),
-                provider_subscription_id=event.get('provider_subscription_id'),
-                provider_customer_id=event.get('provider_customer_id'),
-                raw_metadata=event.get('raw'),
-            )
-        elif event_type == 'subscription_renewed':
-            BillingService.apply_stripe_renewal(
-                provider_subscription_id=event.get('provider_subscription_id'),
-                provider_payment_id=event['provider_payment_id'],
-                amount=event['amount'],
-                currency=event['currency'],
-                period_end=event.get('period_end'),
-                provider_customer_id=event.get('provider_customer_id'),
-                raw_metadata=event.get('raw'),
-            )
-        elif event_type == 'payment_failed':
-            BillingService.mark_past_due(
-                provider_subscription_id=event.get('provider_subscription_id'),
-                provider_customer_id=event.get('provider_customer_id'),
-            )
-        elif event_type == 'subscription_cancelled':
-            BillingService.mark_cancelled(
-                provider_subscription_id=event.get('provider_subscription_id'),
-                provider_customer_id=event.get('provider_customer_id'),
-                period_end=event.get('period_end'),
-            )
+                BillingService.activate_or_extend_subscription(
+                    user=user,
+                    plan=plan,
+                    provider=normalized_provider,
+                    provider_payment_id=event['provider_payment_id'],
+                    amount=event['amount'],
+                    currency=event['currency'],
+                    period_end=event.get('period_end'),
+                    provider_subscription_id=event.get('provider_subscription_id'),
+                    provider_customer_id=event.get('provider_customer_id'),
+                    raw_metadata=event.get('raw'),
+                )
+            elif event_type == 'subscription_renewed':
+                BillingService.apply_stripe_renewal(
+                    provider_subscription_id=event.get('provider_subscription_id'),
+                    provider_payment_id=event['provider_payment_id'],
+                    amount=event['amount'],
+                    currency=event['currency'],
+                    period_end=event.get('period_end'),
+                    provider_customer_id=event.get('provider_customer_id'),
+                    raw_metadata=event.get('raw'),
+                )
+            elif event_type == 'payment_failed':
+                BillingService.mark_past_due(
+                    provider_subscription_id=event.get('provider_subscription_id'),
+                    provider_customer_id=event.get('provider_customer_id'),
+                )
+            elif event_type == 'subscription_cancelled':
+                BillingService.mark_cancelled(
+                    provider_subscription_id=event.get('provider_subscription_id'),
+                    provider_customer_id=event.get('provider_customer_id'),
+                    period_end=event.get('period_end'),
+                )
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         return Response({'status': 'ok'}, status=status.HTTP_200_OK)

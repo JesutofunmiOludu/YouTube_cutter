@@ -98,10 +98,14 @@ class UsageService:
 
     @staticmethod
     def invalidate_premium_cache(user_or_pk) -> None:
-        """Immediately invalidate cached premium status for a user."""
+        """Invalidate cached premium status immediately and after transaction commit."""
         pk = getattr(user_or_pk, 'pk', user_or_pk)
-        if pk:
-            cache.delete(f"user_is_premium:{pk}")
+        if not pk:
+            return
+        cache_key = f"user_is_premium:{pk}"
+        cache.delete(cache_key)
+        if transaction.get_connection().in_atomic_block:
+            transaction.on_commit(lambda _pk=pk: cache.delete(f"user_is_premium:{_pk}"))
 
     @staticmethod
     def ensure_monthly_credits(user) -> int:

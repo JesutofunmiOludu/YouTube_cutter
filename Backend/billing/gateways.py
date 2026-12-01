@@ -834,7 +834,7 @@ def _parse_stripe_webhook(request) -> dict | None:
     sig_header = _get_request_header(request, 'HTTP_STRIPE_SIGNATURE', 'Stripe-Signature')
     timestamp, v1_signatures = _parse_stripe_signature(sig_header)
 
-    if abs(time.time() - timestamp) > _STRIPE_WEBHOOK_TOLERANCE_SECONDS:
+    if abs(int(time.time()) - timestamp) > _STRIPE_WEBHOOK_TOLERANCE_SECONDS:
         raise GatewayVerificationError('Expired Stripe webhook timestamp.')
 
     signed_payload = f'{timestamp}.'.encode('utf-8') + raw_body

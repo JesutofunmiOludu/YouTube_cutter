@@ -17,7 +17,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -360,6 +360,31 @@ class SubscriptionModelAndCreditsTests(TestCase):
             patch_resp = self.client.patch(reverse('auth-me'), {'first_name': 'Updated'}, format='json')
             self.assertEqual(patch_resp.status_code, 200)
             mock_ensure.assert_not_called()
+
+    def test_invalidate_premium_cache_registers_on_commit_in_atomic_block(self):
+        """invalidate_premium_cache deletes immediately and registers transaction.on_commit inside atomic."""
+        cache_key = f"user_is_premium:{self.user.pk}"
+        cache.set(cache_key, False, timeout=300)
+
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            with transaction.atomic():
+                UsageService.invalidate_premium_cache(self.user.pk)
+                self.assertIsNone(cache.get(cache_key))
+                # Simulate a concurrent reader repopulating stale cache before commit completes
+                cache.set(cache_key, False, timeout=300)
+
+        self.assertEqual(len(callbacks), 1)
+        self.assertIsNone(cache.get(cache_key))
+
+        # Outside an atomic block, delete immediately without registering on_commit
+        cache.set(cache_key, False, timeout=300)
+        with (
+            patch('billing.services.transaction.get_connection', return_value=Mock(in_atomic_block=False)),
+            patch('billing.services.transaction.on_commit') as mock_on_commit,
+        ):
+            UsageService.invalidate_premium_cache(self.user)
+        mock_on_commit.assert_not_called()
+        self.assertIsNone(cache.get(cache_key))
 
 
 class GeoRoutingTests(TestCase):
@@ -2381,6 +2406,95 @@ class BillingEndpointsTests(TestCase):
         self.assertEqual(old_sub.status, Subscription.Status.CANCELLED)
         self.assertFalse(Payment.objects.filter(provider_payment_id='in_after_cancel_1').exists())
         self.assertFalse(UsageService.is_premium(self.user))
+
+    @override_settings(STRIPE_WEBHOOK_SECRET='whsec_test_secret')
+    def test_stripe_webhook_huge_timestamp_and_billing_service_value_error_return_400(self):
+        wh_url = reverse('billing-webhook', kwargs={'provider': 'stripe'})
+        csrf_client = APIClient(enforce_csrf_checks=True)
+
+        # >309-digit t= timestamp must return 400 (not OverflowError 500)
+        huge_ts = '9' * 400
+        resp_huge_ts = csrf_client.post(
+            wh_url,
+            data=json.dumps({'type': 'checkout.session.completed', 'data': {'object': {}}}).encode('utf-8'),
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=f't={huge_ts},v1=deadbeef',
+        )
+        self.assertEqual(resp_huge_ts.status_code, 400)
+
+        # ValueError raised by BillingService inside WebhookView.post returns 400 (not 500)
+        now_ts = int(time.time())
+        body = json.dumps({
+            'type': 'checkout.session.completed',
+            'data': {
+                'object': {
+                    'id': 'cs_wh_valerr_1',
+                    'client_reference_id': 'cm_valerr_1',
+                    'payment_status': 'paid',
+                    'amount_total': 1200,
+                    'currency': 'usd',
+                    'customer': 'cus_valerr_1',
+                    'subscription': 'sub_valerr_1',
+                    'metadata': {
+                        'user_id': str(self.user.id),
+                        'plan_id': str(self.monthly_plan.id),
+                        'reference': 'cm_valerr_1',
+                    },
+                },
+            },
+        }).encode('utf-8')
+        with patch(
+            'billing.views.BillingService.activate_or_extend_subscription',
+            side_effect=ValueError('Payment id belongs to a different user.'),
+        ) as mock_activate:
+            resp_valerr = csrf_client.post(
+                wh_url,
+                data=body,
+                content_type='application/json',
+                HTTP_STRIPE_SIGNATURE=self._sign_stripe(body, now_ts),
+            )
+        mock_activate.assert_called_once()
+        self.assertEqual(resp_valerr.status_code, 400)
+        self.assertEqual(resp_valerr.data['detail'], 'Payment id belongs to a different user.')
+
+    @override_settings(
+        DEBUG=True,
+        INTERNAL_IPS=[],
+        BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+        PAYSTACK_SECRET_KEY='',
+        STRIPE_SECRET_KEY='',
+    )
+    def test_non_object_json_body_and_verify_value_error_return_400(self):
+        # JSON array [] on checkout/ and verify/ returns 400 (not AttributeError 500)
+        for url_name in ('billing-checkout', 'billing-verify'):
+            resp = self.client.post(reverse(url_name), [], format='json')
+            self.assertEqual(resp.status_code, 400)
+            self.assertEqual(resp.data['detail'], 'Request body must be a JSON object.')
+
+        # ValueError raised by BillingService inside VerifyPaymentView.post returns 400
+        chk = self.client.post(
+            f"{reverse('billing-checkout')}?country=NG",
+            {'billing_cycle': 'monthly'},
+            format='json',
+        )
+        self.assertEqual(chk.status_code, 200)
+        q = parse_qs(urlparse(chk.data['checkout_url']).query)
+        with patch(
+            'billing.views.BillingService.activate_or_extend_subscription',
+            side_effect=ValueError('Payment id belongs to a different user.'),
+        ) as mock_activate:
+            resp_verify_valerr = self.client.post(
+                reverse('billing-verify'),
+                {
+                    'provider': 'paystack',
+                    'reference': q['reference'][0],
+                    'sim_token': q['sim_token'][0],
+                },
+                format='json',
+            )
+        mock_activate.assert_called_once()
+        self.assertEqual(resp_verify_valerr.status_code, 400)
+        self.assertEqual(resp_verify_valerr.data['detail'], 'Payment id belongs to a different user.')
 
 
 

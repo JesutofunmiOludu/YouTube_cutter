@@ -494,19 +494,23 @@ function PricingLoadingState() {
 // ── Live Premium management view ──────────────────────────
 
 interface PremiumSubscriptionViewProps {
-  user:              User | null
-  subscription:      Subscription | null
-  subLoading:        boolean
-  subError:          string | null
-  pricing:           ReturnType<typeof resolvePricingFromContext>
-  isUpgrading:       boolean
-  isCancellingSub:   boolean
-  showCancelModal:   boolean
-  onRetrySub:        () => void
-  onExtendPass:      (cycle: BillingCycle) => void
-  onOpenCancelModal: () => void
-  onCloseCancelModal:() => void
-  onConfirmCancel:   () => void
+  user:               User | null
+  subscription:       Subscription | null
+  subLoading:         boolean
+  subError:           string | null
+  pricing:            ReturnType<typeof resolvePricingFromContext>
+  contextLoading:     boolean
+  contextError:       string | null
+  hasContext:         boolean
+  onRetryContext:     () => void
+  isUpgrading:        boolean
+  isCancellingSub:    boolean
+  showCancelModal:    boolean
+  onRetrySub:         () => void
+  onExtendPass:       (cycle: BillingCycle) => void
+  onOpenCancelModal:  () => void
+  onCloseCancelModal: () => void
+  onConfirmCancel:    () => void
 }
 
 function PremiumSubscriptionView({
@@ -515,6 +519,10 @@ function PremiumSubscriptionView({
   subLoading,
   subError,
   pricing,
+  contextLoading,
+  contextError,
+  hasContext,
+  onRetryContext,
   isUpgrading,
   isCancellingSub,
   showCancelModal,
@@ -560,6 +568,12 @@ function PremiumSubscriptionView({
 
   const extendAmount =
     extendCycle === 'yearly' ? pricing.yearlyAmount : pricing.monthlyAmount
+  const currentProviderLabel = subscription
+    ? (PROVIDER_LABELS[subscription.payment_provider] ?? subscription.payment_provider)
+    : ''
+  const isCrossProvider = Boolean(
+    subscription && hasContext && pricing.provider !== subscription.payment_provider,
+  )
 
   return (
     <div className="max-w-lg mx-auto py-12 flex flex-col items-center gap-6">
@@ -697,64 +711,145 @@ function PremiumSubscriptionView({
               aria-label="Renew or extend pass"
               className="w-full bg-[var(--color-bg-secondary)] border border-[var(--color-border-tertiary)] rounded-xl p-5 flex flex-col gap-4"
             >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h2 className="text-heading-sm text-[var(--color-text-primary)]">
-                    Renew / Extend pass
-                  </h2>
-                  <p className="text-caption text-[var(--color-text-secondary)] mt-0.5">
-                    Fixed-term {PROVIDER_LABELS[subscription.payment_provider]} pass does not
-                    auto-renew. Extending adds time onto your current expiry date.
-                  </p>
+              {contextLoading && !hasContext ? (
+                <div
+                  className="flex flex-col gap-3"
+                  aria-busy="true"
+                  aria-label="Loading regional pricing"
+                >
+                  <div>
+                    <h2 className="text-heading-sm text-[var(--color-text-primary)]">
+                      Renew / Extend pass
+                    </h2>
+                    <p className="text-caption text-[var(--color-text-secondary)] mt-0.5">
+                      Loading regional pricing…
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Skeleton height="58px" />
+                    <Skeleton height="58px" />
+                  </div>
+                  <Skeleton height="38px" />
                 </div>
-                {pricing.simulatedMode && (
-                  <Badge variant="warning" size="sm" dot>
-                    Dev simulation
-                  </Badge>
-                )}
-              </div>
+              ) : (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h2 className="text-heading-sm text-[var(--color-text-primary)]">
+                        Renew / Extend pass
+                      </h2>
+                      <p className="text-caption text-[var(--color-text-secondary)] mt-0.5">
+                        {isCrossProvider
+                          ? `Fixed-term ${currentProviderLabel} pass does not auto-renew. Checkout from your current region uses ${pricing.providerName} (${pricing.currency}) and switches to that plan from today rather than adding days to your ${currentProviderLabel} pass.`
+                          : hasContext
+                            ? `Fixed-term ${currentProviderLabel} pass does not auto-renew. Extending adds time onto your current expiry date.`
+                            : `Fixed-term ${currentProviderLabel} pass does not auto-renew. Local pricing must load before you can extend.`}
+                      </p>
+                    </div>
+                    {hasContext && pricing.simulatedMode && (
+                      <Badge variant="warning" size="sm" dot>
+                        Dev simulation
+                      </Badge>
+                    )}
+                  </div>
 
-              <div className="grid grid-cols-2 gap-2" role="group" aria-label="Extension duration">
-                {(['monthly', 'yearly'] as const).map((cycle) => {
-                  const selected = extendCycle === cycle
-                  const amount = cycle === 'yearly' ? pricing.yearlyAmount : pricing.monthlyAmount
-                  return (
-                    <button
-                      key={cycle}
-                      type="button"
-                      onClick={() => setExtendCycle(cycle)}
-                      aria-pressed={selected}
+                  {contextError && (
+                    <div
+                      role="alert"
                       className={cn(
-                        'flex flex-col items-start rounded-lg px-3.5 py-2.5 border text-left transition-colors',
-                        selected
-                          ? 'border-primary-600 bg-primary-50 text-primary-900'
-                          : 'border-[var(--color-border-secondary)] bg-[var(--color-bg-primary)] text-[var(--color-text-primary)] hover:border-[var(--color-border-primary)]',
+                        'w-full rounded-lg p-3 border flex items-center justify-between gap-3',
+                        hasContext
+                          ? 'border-warning-200 bg-warning-50 text-warning-800'
+                          : 'border-danger-200 bg-danger-50 text-danger-800',
                       )}
                     >
-                      <span className="text-body-sm font-medium">
-                        {cycle === 'yearly' ? '365-day pass (Yearly)' : '30-day pass (Monthly)'}
-                      </span>
-                      <span className="text-caption text-[var(--color-text-secondary)] tabular-nums">
-                        {formatPrice(amount, pricing.currency)}
-                        {cycle === 'yearly' ? ` · Save ${pricing.savingsPct}%` : ''}
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
+                      <div className="flex items-start gap-2">
+                        <AlertCircle
+                          className={cn(
+                            'w-4 h-4 shrink-0 mt-0.5',
+                            hasContext ? 'text-warning-600' : 'text-danger-600',
+                          )}
+                          aria-hidden="true"
+                        />
+                        <p className="text-body-sm">
+                          {hasContext
+                            ? `${contextError} Showing previously loaded ${pricing.currency} pricing.`
+                            : contextError}
+                        </p>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={contextLoading}
+                        leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+                        onClick={onRetryContext}
+                      >
+                        Retry
+                      </Button>
+                    </div>
+                  )}
 
-              <Button
-                variant="primary"
-                size="md"
-                fullWidth
-                loading={isUpgrading}
-                leftIcon={<Sparkles className="w-4 h-4" />}
-                onClick={() => onExtendPass(extendCycle)}
-              >
-                {isUpgrading
-                  ? 'Redirecting to checkout…'
-                  : `Renew / Extend pass (${formatPrice(extendAmount, pricing.currency)})`}
-              </Button>
+                  <div className="grid grid-cols-2 gap-2" role="group" aria-label="Extension duration">
+                    {(['monthly', 'yearly'] as const).map((cycle) => {
+                      const selected = extendCycle === cycle
+                      const amount = cycle === 'yearly' ? pricing.yearlyAmount : pricing.monthlyAmount
+                      return (
+                        <button
+                          key={cycle}
+                          type="button"
+                          disabled={!hasContext}
+                          onClick={() => setExtendCycle(cycle)}
+                          aria-pressed={selected}
+                          className={cn(
+                            'flex flex-col items-start rounded-lg px-3.5 py-2.5 border text-left transition-colors disabled:opacity-50 disabled:cursor-not-allowed',
+                            selected
+                              ? 'border-primary-600 bg-primary-50 text-primary-900'
+                              : 'border-[var(--color-border-secondary)] bg-[var(--color-bg-primary)] text-[var(--color-text-primary)] hover:border-[var(--color-border-primary)]',
+                          )}
+                        >
+                          <span className="text-body-sm font-medium">
+                            {isCrossProvider && pricing.isRecurring
+                              ? cycle === 'yearly'
+                                ? 'Yearly plan (Auto-renews)'
+                                : 'Monthly plan (Auto-renews)'
+                              : cycle === 'yearly'
+                                ? '365-day pass (Yearly)'
+                                : '30-day pass (Monthly)'}
+                          </span>
+                          <span className="text-caption text-[var(--color-text-secondary)] tabular-nums">
+                            {hasContext ? (
+                              <>
+                                {formatPrice(amount, pricing.currency)}
+                                {cycle === 'yearly' ? ` · Save ${pricing.savingsPct}%` : ''}
+                              </>
+                            ) : (
+                              'Pricing unavailable'
+                            )}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+
+                  <Button
+                    variant="primary"
+                    size="md"
+                    fullWidth
+                    loading={isUpgrading}
+                    disabled={!hasContext}
+                    leftIcon={<Sparkles className="w-4 h-4" />}
+                    onClick={() => onExtendPass(extendCycle)}
+                  >
+                    {isUpgrading
+                      ? 'Redirecting to checkout…'
+                      : !hasContext
+                        ? 'Renew / Extend pass'
+                        : isCrossProvider
+                          ? `Continue with ${pricing.providerName} (${formatPrice(extendAmount, pricing.currency)})`
+                          : `Renew / Extend pass (${formatPrice(extendAmount, pricing.currency)})`}
+                  </Button>
+                </>
+              )}
             </section>
           )}
         </>
@@ -1104,6 +1199,10 @@ export default function PricingPage() {
         subLoading={subLoading}
         subError={subError}
         pricing={pricing}
+        contextLoading={contextLoading}
+        contextError={contextError}
+        hasContext={Boolean(billingContext)}
+        onRetryContext={() => { void fetchBillingContext() }}
         isUpgrading={isUpgrading}
         isCancellingSub={isCancellingSub}
         showCancelModal={showCancelModal}
