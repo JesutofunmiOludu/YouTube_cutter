@@ -640,6 +640,16 @@ def _verify_stripe_payment(
     }
 
 
+def _constant_time_equals(a: str, b: str) -> bool:
+    """Compare two strings in constant time over UTF-8 bytes so non-ASCII never raises TypeError."""
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    try:
+        return hmac.compare_digest(a.encode('utf-8'), b.encode('utf-8'))
+    except UnicodeEncodeError:
+        return False
+
+
 def _get_request_header(request, meta_key: str, header_name: str) -> str:
     meta = getattr(request, 'META', None) or {}
     val = meta.get(meta_key)
@@ -688,7 +698,7 @@ def _parse_paystack_webhook(request) -> dict | None:
     raw_body = _get_raw_body(request)
     signature = _get_request_header(request, 'HTTP_X_PAYSTACK_SIGNATURE', 'X-Paystack-Signature')
     expected_sig = hmac.new(secret_key.encode('utf-8'), raw_body, hashlib.sha512).hexdigest()
-    if not signature or not hmac.compare_digest(expected_sig.lower(), signature.lower()):
+    if not signature or not _constant_time_equals(expected_sig.lower(), signature.lower()):
         raise GatewayVerificationError('Invalid Paystack webhook signature.')
 
     payload = _parse_json_body(raw_body, 'Paystack')
@@ -725,7 +735,7 @@ def _parse_flutterwave_webhook(request) -> dict | None:
         raise GatewayVerificationError('Flutterwave webhook configuration is incomplete.')
 
     verif_hash = _get_request_header(request, 'HTTP_VERIF_HASH', 'verif-hash')
-    if not verif_hash or not hmac.compare_digest(verif_hash, webhook_hash):
+    if not verif_hash or not _constant_time_equals(verif_hash, webhook_hash):
         raise GatewayVerificationError('Invalid Flutterwave webhook signature.')
 
     raw_body = _get_raw_body(request)
@@ -836,7 +846,7 @@ def _parse_stripe_webhook(request) -> dict | None:
 
     matched = False
     for sig in v1_signatures:
-        if hmac.compare_digest(expected_sig.lower(), sig.lower()):
+        if _constant_time_equals(expected_sig.lower(), sig.lower()):
             matched = True
     if not matched:
         raise GatewayVerificationError('Invalid Stripe webhook signature.')

@@ -1470,4 +1470,52 @@ class GatewayAdapterTests(TestCase):
         with self.assertRaises(GatewayVerificationError):
             parse_webhook('stripe', req_stripe)
 
+    @override_settings(
+        PAYSTACK_SECRET_KEY='sk_test_paystack',
+        FLUTTERWAVE_WEBHOOK_HASH='flw_secret_caf\xe9',
+        FLUTTERWAVE_SECRET_KEY='FLWSECK_TEST-123',
+        STRIPE_WEBHOOK_SECRET='whsec_test_secret',
+    )
+    def test_non_ascii_webhook_headers_raise_verification_error_not_type_error(self):
+        from billing.gateways import GatewayVerificationError, parse_webhook
+
+        body = json.dumps({'event': 'ping'}).encode('utf-8')
+        non_ascii_sig = 'bad\xe9sig\xff'
+
+        req_paystack = self.factory.post(
+            '/api/billing/webhooks/paystack/',
+            data=body,
+            content_type='application/json',
+            HTTP_X_PAYSTACK_SIGNATURE=non_ascii_sig,
+        )
+        with self.assertRaises(GatewayVerificationError):
+            parse_webhook('paystack', req_paystack)
+
+        req_flw_bad = self.factory.post(
+            '/api/billing/webhooks/flutterwave/',
+            data=body,
+            content_type='application/json',
+            HTTP_VERIF_HASH=non_ascii_sig,
+        )
+        with self.assertRaises(GatewayVerificationError):
+            parse_webhook('flutterwave', req_flw_bad)
+
+        # Non-ASCII FLUTTERWAVE_WEBHOOK_HASH also compares cleanly without TypeError
+        req_flw_match = self.factory.post(
+            '/api/billing/webhooks/flutterwave/',
+            data=body,
+            content_type='application/json',
+            HTTP_VERIF_HASH='flw_secret_caf\xe9',
+        )
+        self.assertIsNone(parse_webhook('flutterwave', req_flw_match))
+
+        req_stripe = self.factory.post(
+            '/api/billing/webhooks/stripe/',
+            data=body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=f't={int(time.time())},v1={non_ascii_sig}',
+        )
+        with self.assertRaises(GatewayVerificationError):
+            parse_webhook('stripe', req_stripe)
+
 
