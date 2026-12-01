@@ -3,9 +3,14 @@ billing/tests.py
 ================
 Unit tests for credit deductions, freemium limits, cached queries, and billing endpoints.
 """
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
+import hashlib
+import hmac
+import json
+import time
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlparse
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -533,3 +538,936 @@ class GeoRoutingTests(TestCase):
         maybe_persist_user_country(self.user, 'GH', True)
         self.user.refresh_from_db()
         self.assertEqual(self.user.country_code, 'NG')
+
+
+class GatewayAdapterTests(TestCase):
+
+    def setUp(self):
+        cache.clear()
+        self.factory = RequestFactory()
+        self.user = User.objects.create_user(
+            email='buyer@vidmind.ai',
+            password='password123',
+            first_name='Buyer',
+            last_name='One',
+        )
+        self.other_user = User.objects.create_user(
+            email='other@vidmind.ai',
+            password='password123',
+            first_name='Other',
+            last_name='User',
+        )
+        self.monthly_plan = SubscriptionPlan.objects.get(name='premium', billing_cycle='monthly')
+        self.yearly_plan = SubscriptionPlan.objects.get(name='premium', billing_cycle='yearly')
+
+    def test_is_simulated_mode_fail_closed_guard(self):
+        from billing.gateways import is_simulated_mode
+
+        with override_settings(
+            DEBUG=True,
+            BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+            PAYSTACK_SECRET_KEY='',
+            FLUTTERWAVE_SECRET_KEY='',
+            STRIPE_SECRET_KEY='',
+        ):
+            self.assertTrue(is_simulated_mode('paystack'))
+            self.assertTrue(is_simulated_mode('flutterwave'))
+            self.assertTrue(is_simulated_mode('stripe'))
+            self.assertFalse(is_simulated_mode('unknown'))
+
+        # DEBUG=False must always fail closed even if BILLING_ALLOW_SIMULATED_CHECKOUT=True
+        with override_settings(
+            DEBUG=False,
+            BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+            PAYSTACK_SECRET_KEY='',
+            FLUTTERWAVE_SECRET_KEY='',
+            STRIPE_SECRET_KEY='',
+        ):
+            self.assertFalse(is_simulated_mode('paystack'))
+            self.assertFalse(is_simulated_mode('flutterwave'))
+            self.assertFalse(is_simulated_mode('stripe'))
+
+        # BILLING_ALLOW_SIMULATED_CHECKOUT=False disables simulation even in DEBUG=True
+        with override_settings(
+            DEBUG=True,
+            BILLING_ALLOW_SIMULATED_CHECKOUT=False,
+            PAYSTACK_SECRET_KEY='',
+        ):
+            self.assertFalse(is_simulated_mode('paystack'))
+
+        # Configured secret key disables simulation for that provider only
+        with override_settings(
+            DEBUG=True,
+            BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+            PAYSTACK_SECRET_KEY='sk_test_paystack',
+            STRIPE_SECRET_KEY='',
+        ):
+            self.assertFalse(is_simulated_mode('paystack'))
+            self.assertTrue(is_simulated_mode('stripe'))
+
+    @override_settings(DEBUG=False, PAYSTACK_SECRET_KEY='sk_test_paystack')
+    @patch('billing.gateways.requests.post')
+    def test_paystack_create_checkout_monthly_and_yearly_kobo_omits_plan(self, mock_post):
+        from billing.gateways import create_checkout
+        from billing.geo import RoutingConfig
+
+        mock_post.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'status': True,
+                'data': {
+                    'authorization_url': 'https://checkout.paystack.com/abc',
+                    'reference': 'ref_ps_1',
+                },
+            },
+        )
+        routing = RoutingConfig(
+            country_code='NG',
+            provider='paystack',
+            currency='NGN',
+            price_field='price_ngn',
+            is_recurring=False,
+        )
+
+        res_monthly = create_checkout(
+            self.user,
+            self.monthly_plan,
+            routing,
+            'ref_ps_1',
+            'http://localhost:3000',
+        )
+        self.assertEqual(res_monthly['checkout_url'], 'https://checkout.paystack.com/abc')
+        self.assertEqual(res_monthly['reference'], 'ref_ps_1')
+        self.assertFalse(res_monthly['simulated'])
+
+        call_kwargs = mock_post.call_args.kwargs
+        self.assertEqual(mock_post.call_args.args[0], 'https://api.paystack.co/transaction/initialize')
+        self.assertEqual(call_kwargs['headers']['Authorization'], 'Bearer sk_test_paystack')
+        self.assertEqual(call_kwargs['json']['amount'], 1200000)
+        self.assertEqual(call_kwargs['json']['currency'], 'NGN')
+        self.assertEqual(call_kwargs['json']['reference'], 'ref_ps_1')
+        self.assertIn('billing_verify=1', call_kwargs['json']['callback_url'])
+        self.assertIn('provider=paystack', call_kwargs['json']['callback_url'])
+        self.assertNotIn('plan', call_kwargs['json'])
+
+        mock_post.reset_mock()
+        mock_post.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'status': True,
+                'data': {
+                    'authorization_url': 'https://checkout.paystack.com/yr',
+                    'reference': 'ref_ps_2',
+                },
+            },
+        )
+        create_checkout(
+            self.user,
+            self.yearly_plan,
+            {'provider': 'paystack', 'currency': 'NGN'},
+            'ref_ps_2',
+            'http://localhost:3000',
+        )
+        yearly_json = mock_post.call_args.kwargs['json']
+        self.assertEqual(yearly_json['amount'], 9600000)
+        self.assertNotIn('plan', yearly_json)
+
+    @override_settings(DEBUG=False, FLUTTERWAVE_SECRET_KEY='FLWSECK_TEST-123')
+    @patch('billing.gateways.requests.post')
+    def test_flutterwave_create_checkout_monthly_and_yearly_omits_payment_plan(self, mock_post):
+        from billing.gateways import create_checkout
+
+        mock_post.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'status': 'success',
+                'data': {'link': 'https://checkout.flutterwave.com/pay/xyz'},
+            },
+        )
+
+        res_monthly = create_checkout(
+            self.user,
+            self.monthly_plan,
+            {'provider': 'flutterwave', 'currency': 'USD'},
+            'ref_flw_1',
+            'http://localhost:3000/',
+        )
+        self.assertEqual(res_monthly, {
+            'checkout_url': 'https://checkout.flutterwave.com/pay/xyz',
+            'reference': 'ref_flw_1',
+            'simulated': False,
+        })
+        self.assertEqual(mock_post.call_args.args[0], 'https://api.flutterwave.com/v3/payments')
+        self.assertEqual(mock_post.call_args.kwargs['headers']['Authorization'], 'Bearer FLWSECK_TEST-123')
+        monthly_json = mock_post.call_args.kwargs['json']
+        self.assertEqual(monthly_json['currency'], 'USD')
+        self.assertEqual(monthly_json['amount'], 12.0)
+        self.assertEqual(monthly_json['tx_ref'], 'ref_flw_1')
+        self.assertIn('http://localhost:3000/pricing?', monthly_json['redirect_url'])
+        self.assertIn('billing_verify=1', monthly_json['redirect_url'])
+        self.assertIn('provider=flutterwave', monthly_json['redirect_url'])
+        self.assertNotIn('payment_plan', monthly_json)
+
+        mock_post.reset_mock()
+        create_checkout(
+            self.user,
+            self.yearly_plan,
+            {'provider': 'flutterwave', 'currency': 'USD'},
+            'ref_flw_2',
+            'http://localhost:3000',
+        )
+        yearly_json = mock_post.call_args.kwargs['json']
+        self.assertEqual(yearly_json['amount'], 96.0)
+        self.assertNotIn('payment_plan', yearly_json)
+
+    @override_settings(DEBUG=False, STRIPE_SECRET_KEY='sk_test_stripe')
+    @patch('billing.gateways.requests.post')
+    def test_stripe_create_checkout_monthly_and_yearly_subscription(self, mock_post):
+        from billing.gateways import create_checkout
+
+        mock_post.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'id': 'cs_test_123',
+                'url': 'https://checkout.stripe.com/c/pay/cs_test_123',
+            },
+        )
+
+        res = create_checkout(
+            self.user,
+            self.monthly_plan,
+            {'provider': 'stripe', 'currency': 'USD'},
+            'ref_st_1',
+            'http://localhost:3000',
+        )
+        self.assertEqual(res, {
+            'checkout_url': 'https://checkout.stripe.com/c/pay/cs_test_123',
+            'reference': 'ref_st_1',
+            'simulated': False,
+        })
+        self.assertEqual(mock_post.call_args.args[0], 'https://api.stripe.com/v1/checkout/sessions')
+        self.assertEqual(mock_post.call_args.kwargs['auth'], ('sk_test_stripe', ''))
+        data = mock_post.call_args.kwargs['data']
+        self.assertEqual(data['mode'], 'subscription')
+        self.assertEqual(data['customer_email'], self.user.email)
+        self.assertEqual(data['client_reference_id'], 'ref_st_1')
+        self.assertEqual(data['line_items[0][price_data][currency]'], 'usd')
+        self.assertEqual(data['line_items[0][price_data][unit_amount]'], 1200)
+        self.assertEqual(data['line_items[0][price_data][recurring][interval]'], 'month')
+        self.assertEqual(
+            data['success_url'],
+            'http://localhost:3000/pricing?billing_verify=1&provider=stripe&session_id={CHECKOUT_SESSION_ID}',
+        )
+        self.assertEqual(data['metadata[user_id]'], str(self.user.id))
+        self.assertEqual(data['metadata[plan_id]'], str(self.monthly_plan.id))
+        self.assertEqual(data['metadata[reference]'], 'ref_st_1')
+
+        mock_post.reset_mock()
+        create_checkout(
+            self.user,
+            self.yearly_plan,
+            {'provider': 'stripe', 'currency': 'USD'},
+            'ref_st_2',
+            'http://localhost:3000',
+        )
+        yearly_data = mock_post.call_args.kwargs['data']
+        self.assertEqual(yearly_data['line_items[0][price_data][unit_amount]'], 9600)
+        self.assertEqual(yearly_data['line_items[0][price_data][recurring][interval]'], 'year')
+
+    @override_settings(
+        DEBUG=True,
+        BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+        PAYSTACK_SECRET_KEY='',
+        STRIPE_SECRET_KEY='',
+    )
+    def test_simulated_checkout_and_verify_validation(self):
+        from billing.gateways import (
+            GatewayVerificationError,
+            cancel_stripe_subscription,
+            create_checkout,
+            verify_payment,
+        )
+
+        checkout = create_checkout(
+            self.user,
+            self.monthly_plan,
+            {'provider': 'paystack', 'currency': 'NGN'},
+            'sim_ref_1',
+            'http://localhost:3000',
+        )
+        self.assertTrue(checkout['simulated'])
+        self.assertEqual(checkout['reference'], 'sim_ref_1')
+
+        parsed = urlparse(checkout['checkout_url'])
+        query = parse_qs(parsed.query)
+        self.assertEqual(parsed.path, '/pricing')
+        self.assertEqual(query['billing_verify'], ['1'])
+        self.assertEqual(query['provider'], ['paystack'])
+        self.assertEqual(query['reference'], ['sim_ref_1'])
+        sim_token = query['sim_token'][0]
+
+        verified = verify_payment(
+            'paystack',
+            self.user,
+            {'reference': 'sim_ref_1', 'sim_token': sim_token},
+            expected_amount=Decimal('12000.00'),
+            expected_currency='NGN',
+        )
+        self.assertEqual(verified['provider_payment_id'], 'sim_ref_1')
+        self.assertEqual(verified['plan_id'], str(self.monthly_plan.id))
+        self.assertEqual(verified['billing_cycle'], 'monthly')
+        self.assertEqual(verified['amount'], Decimal('12000.00'))
+        self.assertEqual(verified['currency'], 'NGN')
+        self.assertIsNone(verified['provider_subscription_id'])
+
+        # Tampered token rejected
+        with self.assertRaises(GatewayVerificationError):
+            verify_payment(
+                'paystack',
+                self.user,
+                {'sim_token': sim_token + 'tampered'},
+                expected_amount=Decimal('12000.00'),
+                expected_currency='NGN',
+            )
+
+        # Ownership mismatch rejected
+        with self.assertRaises(GatewayVerificationError):
+            verify_payment(
+                'paystack',
+                self.other_user,
+                {'sim_token': sim_token},
+                expected_amount=Decimal('12000.00'),
+                expected_currency='NGN',
+            )
+
+        # Amount mismatch rejected
+        with self.assertRaises(GatewayVerificationError):
+            verify_payment(
+                'paystack',
+                self.user,
+                {'sim_token': sim_token},
+                expected_amount=Decimal('96000.00'),
+                expected_currency='NGN',
+            )
+
+        # Simulated Stripe produces recurring subscription ID and cancels cleanly
+        stripe_checkout = create_checkout(
+            self.user,
+            self.monthly_plan,
+            {'provider': 'stripe', 'currency': 'USD'},
+            'sim_st_1',
+            'http://localhost:3000',
+        )
+        stripe_token = parse_qs(urlparse(stripe_checkout['checkout_url']).query)['sim_token'][0]
+        stripe_verified = verify_payment(
+            'stripe',
+            self.user,
+            {'sim_token': stripe_token},
+            expected_amount=Decimal('12.00'),
+            expected_currency='USD',
+        )
+        self.assertTrue(stripe_verified['provider_subscription_id'])
+        cancel_res = cancel_stripe_subscription(stripe_verified['provider_subscription_id'])
+        self.assertTrue(cancel_res['cancel_at_period_end'])
+
+    def test_debug_false_empty_keys_raises_gateway_config_error(self):
+        from billing.gateways import (
+            GatewayConfigError,
+            cancel_stripe_subscription,
+            create_checkout,
+            verify_payment,
+        )
+
+        # Create a sim token in DEBUG=True, then attempt to use it when DEBUG=False
+        with override_settings(
+            DEBUG=True,
+            BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+            PAYSTACK_SECRET_KEY='',
+        ):
+            sim_checkout = create_checkout(
+                self.user,
+                self.monthly_plan,
+                {'provider': 'paystack', 'currency': 'NGN'},
+                'sim_ref_blocked',
+                'http://localhost:3000',
+            )
+            sim_token = parse_qs(urlparse(sim_checkout['checkout_url']).query)['sim_token'][0]
+
+        with override_settings(
+            DEBUG=False,
+            BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+            PAYSTACK_SECRET_KEY='',
+            FLUTTERWAVE_SECRET_KEY='',
+            STRIPE_SECRET_KEY='',
+        ):
+            for provider, currency in (('paystack', 'NGN'), ('flutterwave', 'USD'), ('stripe', 'USD')):
+                with self.assertRaises(GatewayConfigError):
+                    create_checkout(
+                        self.user,
+                        self.monthly_plan,
+                        {'provider': provider, 'currency': currency},
+                        f'ref_{provider}',
+                        'http://localhost:3000',
+                    )
+
+            with self.assertRaises(GatewayConfigError):
+                verify_payment(
+                    'paystack',
+                    self.user,
+                    {'sim_token': sim_token, 'reference': 'sim_ref_blocked'},
+                    expected_amount=Decimal('12000.00'),
+                    expected_currency='NGN',
+                )
+
+            with self.assertRaises(GatewayConfigError):
+                cancel_stripe_subscription('sub_live_123')
+
+    @override_settings(
+        DEBUG=False,
+        PAYSTACK_SECRET_KEY='sk_test_paystack',
+        FLUTTERWAVE_SECRET_KEY='FLWSECK_TEST-123',
+        STRIPE_SECRET_KEY='sk_test_stripe',
+    )
+    @patch('billing.gateways.requests.get')
+    def test_live_verify_payment_ownership_amount_and_stripe_reference(self, mock_get):
+        from billing.gateways import GatewayVerificationError, verify_payment
+
+        # 1. Paystack live verify & ownership mismatch
+        mock_get.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'status': True,
+                'data': {
+                    'status': 'success',
+                    'reference': 'ps_ref_1',
+                    'amount': 1200000,
+                    'currency': 'NGN',
+                    'customer': {'customer_code': 'CUS_ps_1'},
+                    'metadata': {
+                        'user_id': str(self.user.id),
+                        'plan_id': str(self.monthly_plan.id),
+                        'billing_cycle': 'monthly',
+                    },
+                },
+            },
+        )
+        ps = verify_payment(
+            'paystack',
+            self.user,
+            {'reference': 'ps_ref_1'},
+            expected_amount=Decimal('12000.00'),
+            expected_currency='NGN',
+        )
+        self.assertEqual(ps['provider_payment_id'], 'ps_ref_1')
+        self.assertEqual(ps['amount'], Decimal('12000.00'))
+        self.assertEqual(ps['provider_customer_id'], 'CUS_ps_1')
+        self.assertIsNone(ps['provider_subscription_id'])
+        mock_get.assert_called_with(
+            'https://api.paystack.co/transaction/verify/ps_ref_1',
+            headers={'Authorization': 'Bearer sk_test_paystack'},
+            timeout=15,
+        )
+
+        with self.assertRaises(GatewayVerificationError):
+            verify_payment(
+                'paystack',
+                self.other_user,
+                {'reference': 'ps_ref_1'},
+                expected_amount=Decimal('12000.00'),
+                expected_currency='NGN',
+            )
+
+        # 2. Flutterwave live verify
+        mock_get.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'status': 'success',
+                'data': {
+                    'id': 98765,
+                    'status': 'successful',
+                    'tx_ref': 'flw_ref_1',
+                    'amount': 12.0,
+                    'currency': 'USD',
+                    'customer': {'id': 4455},
+                    'meta': {
+                        'user_id': str(self.user.id),
+                        'plan_id': str(self.monthly_plan.id),
+                        'billing_cycle': 'monthly',
+                    },
+                },
+            },
+        )
+        flw = verify_payment(
+            'flutterwave',
+            self.user,
+            {'transaction_id': '98765', 'tx_ref': 'flw_ref_1'},
+            expected_amount=Decimal('12.00'),
+            expected_currency='USD',
+        )
+        self.assertEqual(flw['provider_payment_id'], 'flw_ref_1')
+        self.assertEqual(flw['amount'], Decimal('12.0'))
+        self.assertEqual(flw['provider_customer_id'], '4455')
+        mock_get.assert_called_with(
+            'https://api.flutterwave.com/v3/transactions/98765/verify',
+            headers={'Authorization': 'Bearer FLWSECK_TEST-123'},
+            timeout=15,
+        )
+
+        # 3. Stripe live verify normalizes provider_payment_id to client_reference_id
+        period_end_ts = int((timezone.now() + timedelta(days=30)).timestamp())
+        mock_get.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'id': 'cs_live_1',
+                'client_reference_id': 'tx_ref_st_1',
+                'payment_status': 'paid',
+                'amount_total': 1200,
+                'currency': 'usd',
+                'customer': 'cus_123',
+                'subscription': {
+                    'id': 'sub_123',
+                    'current_period_end': period_end_ts,
+                },
+                'metadata': {
+                    'user_id': str(self.user.id),
+                    'plan_id': str(self.monthly_plan.id),
+                    'billing_cycle': 'monthly',
+                    'reference': 'tx_ref_st_1',
+                },
+            },
+        )
+        st = verify_payment(
+            'stripe',
+            self.user,
+            {'session_id': 'cs_live_1'},
+            expected_amount=Decimal('12.00'),
+            expected_currency='USD',
+        )
+        self.assertEqual(st['provider_payment_id'], 'tx_ref_st_1')
+        self.assertEqual(st['provider_subscription_id'], 'sub_123')
+        self.assertEqual(st['provider_customer_id'], 'cus_123')
+        self.assertEqual(st['amount'], Decimal('12.00'))
+        self.assertEqual(st['currency'], 'USD')
+        self.assertEqual(st['period_end'], datetime.fromtimestamp(period_end_ts, tz=dt_timezone.utc))
+        mock_get.assert_called_with(
+            'https://api.stripe.com/v1/checkout/sessions/cs_live_1?expand[]=subscription',
+            auth=('sk_test_stripe', ''),
+            timeout=15,
+        )
+
+    @override_settings(PAYSTACK_SECRET_KEY='sk_test_paystack')
+    def test_paystack_parse_webhook_hmac_sha512(self):
+        from billing.gateways import GatewayVerificationError, parse_webhook
+
+        payload = {
+            'event': 'charge.success',
+            'data': {
+                'status': 'success',
+                'reference': 'ps_wh_1',
+                'amount': 1200000,
+                'currency': 'NGN',
+                'customer': {'customer_code': 'CUS_wh'},
+                'metadata': {
+                    'user_id': str(self.user.id),
+                    'plan_id': str(self.monthly_plan.id),
+                },
+            },
+        }
+        body = json.dumps(payload).encode('utf-8')
+        sig = hmac.new(b'sk_test_paystack', body, hashlib.sha512).hexdigest()
+        req = self.factory.post(
+            '/api/billing/webhooks/paystack/',
+            data=body,
+            content_type='application/json',
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+        event = parse_webhook('paystack', req)
+        self.assertEqual(event['event_type'], 'payment_succeeded')
+        self.assertEqual(event['provider_payment_id'], 'ps_wh_1')
+        self.assertEqual(event['user_id'], str(self.user.id))
+        self.assertEqual(event['plan_id'], str(self.monthly_plan.id))
+        self.assertEqual(event['amount'], Decimal('12000.00'))
+        self.assertEqual(event['currency'], 'NGN')
+
+        # Unrelated event returns None cleanly
+        other_body = json.dumps({'event': 'transfer.success', 'data': {}}).encode('utf-8')
+        other_sig = hmac.new(b'sk_test_paystack', other_body, hashlib.sha512).hexdigest()
+        req_other = self.factory.post(
+            '/api/billing/webhooks/paystack/',
+            data=other_body,
+            content_type='application/json',
+            HTTP_X_PAYSTACK_SIGNATURE=other_sig,
+        )
+        self.assertIsNone(parse_webhook('paystack', req_other))
+
+        # Invalid signature raises GatewayVerificationError
+        req_bad = self.factory.post(
+            '/api/billing/webhooks/paystack/',
+            data=body,
+            content_type='application/json',
+            HTTP_X_PAYSTACK_SIGNATURE='deadbeef',
+        )
+        with self.assertRaises(GatewayVerificationError):
+            parse_webhook('paystack', req_bad)
+
+        # Missing secret fails closed
+        with override_settings(PAYSTACK_SECRET_KEY=''):
+            with self.assertRaises(GatewayVerificationError):
+                parse_webhook('paystack', req)
+
+    @override_settings(
+        FLUTTERWAVE_WEBHOOK_HASH='flw_hash_secret',
+        FLUTTERWAVE_SECRET_KEY='FLWSECK_TEST-123',
+    )
+    @patch('billing.gateways.requests.get')
+    def test_flutterwave_parse_webhook_verif_hash_and_crosscheck(self, mock_get):
+        from billing.gateways import GatewayVerificationError, parse_webhook
+
+        payload = {
+            'event': 'charge.completed',
+            'data': {
+                'id': 555666,
+                'tx_ref': 'flw_wh_1',
+                'status': 'successful',
+                'amount': 96,
+                'currency': 'USD',
+            },
+        }
+        body = json.dumps(payload).encode('utf-8')
+        mock_get.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'status': 'success',
+                'data': {
+                    'id': 555666,
+                    'tx_ref': 'flw_wh_1',
+                    'status': 'successful',
+                    'amount': 96,
+                    'currency': 'USD',
+                    'customer': {'id': 7788},
+                    'meta': {
+                        'user_id': str(self.user.id),
+                        'plan_id': str(self.yearly_plan.id),
+                    },
+                },
+            },
+        )
+
+        req = self.factory.post(
+            '/api/billing/webhooks/flutterwave/',
+            data=body,
+            content_type='application/json',
+            HTTP_VERIF_HASH='flw_hash_secret',
+        )
+        event = parse_webhook('flutterwave', req)
+        self.assertEqual(event['event_type'], 'payment_succeeded')
+        self.assertEqual(event['provider_payment_id'], 'flw_wh_1')
+        self.assertEqual(event['user_id'], str(self.user.id))
+        self.assertEqual(event['plan_id'], str(self.yearly_plan.id))
+        self.assertEqual(event['amount'], Decimal('96'))
+        self.assertEqual(event['currency'], 'USD')
+        mock_get.assert_called_once_with(
+            'https://api.flutterwave.com/v3/transactions/555666/verify',
+            headers={'Authorization': 'Bearer FLWSECK_TEST-123'},
+            timeout=15,
+        )
+
+        # Invalid verif-hash rejected without calling /verify
+        mock_get.reset_mock()
+        req_bad = self.factory.post(
+            '/api/billing/webhooks/flutterwave/',
+            data=body,
+            content_type='application/json',
+            HTTP_VERIF_HASH='wrong_hash',
+        )
+        with self.assertRaises(GatewayVerificationError):
+            parse_webhook('flutterwave', req_bad)
+        mock_get.assert_not_called()
+
+        # Cross-verify rejection raises GatewayVerificationError
+        mock_get.return_value = Mock(
+            status_code=200,
+            json=lambda: {'status': 'success', 'data': {'status': 'failed'}},
+        )
+        with self.assertRaises(GatewayVerificationError):
+            parse_webhook('flutterwave', req)
+
+        # Missing FLUTTERWAVE_SECRET_KEY fails closed
+        with override_settings(FLUTTERWAVE_SECRET_KEY=''):
+            with self.assertRaises(GatewayVerificationError):
+                parse_webhook('flutterwave', req)
+
+    @override_settings(STRIPE_WEBHOOK_SECRET='whsec_test_secret')
+    def test_stripe_parse_webhook_signature_tolerance_and_events(self):
+        from billing.gateways import GatewayVerificationError, parse_webhook
+
+        def sign_stripe(raw_body: bytes, ts: int, secret: str = 'whsec_test_secret', extra_v1: bool = False) -> str:
+            signed = f'{ts}.'.encode('utf-8') + raw_body
+            digest = hmac.new(secret.encode('utf-8'), signed, hashlib.sha256).hexdigest()
+            if extra_v1:
+                return f't={ts},v1=0000deadbeef,v1={digest}'
+            return f't={ts},v1={digest}'
+
+        now_ts = int(time.time())
+        period_end_ts = now_ts + 86400 * 30
+
+        # 1. checkout.session.completed normalizes provider_payment_id to client_reference_id & accepts multiple v1
+        checkout_body = json.dumps({
+            'type': 'checkout.session.completed',
+            'data': {
+                'object': {
+                    'id': 'cs_wh_1',
+                    'client_reference_id': 'tx_ref_st_1',
+                    'payment_status': 'paid',
+                    'amount_total': 1200,
+                    'currency': 'usd',
+                    'customer': 'cus_st_1',
+                    'subscription': 'sub_st_1',
+                    'metadata': {
+                        'user_id': str(self.user.id),
+                        'plan_id': str(self.monthly_plan.id),
+                        'reference': 'tx_ref_st_1',
+                    },
+                },
+            },
+        }).encode('utf-8')
+        req_checkout = self.factory.post(
+            '/api/billing/webhooks/stripe/',
+            data=checkout_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=sign_stripe(checkout_body, now_ts, extra_v1=True),
+        )
+        ev_checkout = parse_webhook('stripe', req_checkout)
+        self.assertEqual(ev_checkout['event_type'], 'payment_succeeded')
+        self.assertEqual(ev_checkout['provider_payment_id'], 'tx_ref_st_1')
+        self.assertEqual(ev_checkout['provider_subscription_id'], 'sub_st_1')
+        self.assertEqual(ev_checkout['amount'], Decimal('12.00'))
+
+        # 2. invoice.payment_succeeded (subscription_cycle) uses invoice.id
+        renewal_body = json.dumps({
+            'type': 'invoice.payment_succeeded',
+            'data': {
+                'object': {
+                    'id': 'in_renew_1',
+                    'billing_reason': 'subscription_cycle',
+                    'amount_paid': 1200,
+                    'currency': 'usd',
+                    'customer': 'cus_st_1',
+                    'subscription': 'sub_st_1',
+                    'lines': {'data': [{'period': {'end': period_end_ts}}]},
+                    'subscription_details': {
+                        'metadata': {
+                            'user_id': str(self.user.id),
+                            'plan_id': str(self.monthly_plan.id),
+                        },
+                    },
+                },
+            },
+        }).encode('utf-8')
+        req_renewal = self.factory.post(
+            '/api/billing/webhooks/stripe/',
+            data=renewal_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=sign_stripe(renewal_body, now_ts),
+        )
+        ev_renewal = parse_webhook('stripe', req_renewal)
+        self.assertEqual(ev_renewal['event_type'], 'subscription_renewed')
+        self.assertEqual(ev_renewal['provider_payment_id'], 'in_renew_1')
+        self.assertEqual(ev_renewal['provider_subscription_id'], 'sub_st_1')
+        self.assertEqual(ev_renewal['period_end'], datetime.fromtimestamp(period_end_ts, tz=dt_timezone.utc))
+
+        # 3. invoice.payment_succeeded (subscription_create) ignored cleanly
+        create_inv_body = json.dumps({
+            'type': 'invoice.payment_succeeded',
+            'data': {'object': {'id': 'in_init_1', 'billing_reason': 'subscription_create'}},
+        }).encode('utf-8')
+        req_create_inv = self.factory.post(
+            '/api/billing/webhooks/stripe/',
+            data=create_inv_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=sign_stripe(create_inv_body, now_ts),
+        )
+        self.assertIsNone(parse_webhook('stripe', req_create_inv))
+
+        # 4. invoice.payment_failed & customer.subscription.deleted
+        failed_body = json.dumps({
+            'type': 'invoice.payment_failed',
+            'data': {
+                'object': {
+                    'id': 'in_fail_1',
+                    'amount_due': 1200,
+                    'currency': 'usd',
+                    'customer': 'cus_st_1',
+                    'subscription': 'sub_st_1',
+                },
+            },
+        }).encode('utf-8')
+        ev_failed = parse_webhook(
+            'stripe',
+            self.factory.post(
+                '/api/billing/webhooks/stripe/',
+                data=failed_body,
+                content_type='application/json',
+                HTTP_STRIPE_SIGNATURE=sign_stripe(failed_body, now_ts),
+            ),
+        )
+        self.assertEqual(ev_failed['event_type'], 'payment_failed')
+        self.assertEqual(ev_failed['provider_subscription_id'], 'sub_st_1')
+
+        deleted_body = json.dumps({
+            'type': 'customer.subscription.deleted',
+            'data': {
+                'object': {
+                    'id': 'sub_st_1',
+                    'customer': 'cus_st_1',
+                    'current_period_end': period_end_ts,
+                },
+            },
+        }).encode('utf-8')
+        ev_deleted = parse_webhook(
+            'stripe',
+            self.factory.post(
+                '/api/billing/webhooks/stripe/',
+                data=deleted_body,
+                content_type='application/json',
+                HTTP_STRIPE_SIGNATURE=sign_stripe(deleted_body, now_ts),
+            ),
+        )
+        self.assertEqual(ev_deleted['event_type'], 'subscription_cancelled')
+        self.assertEqual(ev_deleted['provider_subscription_id'], 'sub_st_1')
+
+        # 5. Expired timestamp (> 300s) & invalid signature rejected
+        expired_ts = now_ts - 301
+        req_expired = self.factory.post(
+            '/api/billing/webhooks/stripe/',
+            data=checkout_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=sign_stripe(checkout_body, expired_ts),
+        )
+        with self.assertRaises(GatewayVerificationError):
+            parse_webhook('stripe', req_expired)
+
+        req_bad_sig = self.factory.post(
+            '/api/billing/webhooks/stripe/',
+            data=checkout_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=f't={now_ts},v1=badhex',
+        )
+        with self.assertRaises(GatewayVerificationError):
+            parse_webhook('stripe', req_bad_sig)
+
+    @override_settings(DEBUG=False, STRIPE_SECRET_KEY='sk_test_stripe')
+    @patch('billing.gateways.requests.post')
+    def test_cancel_stripe_subscription_live(self, mock_post):
+        from billing.gateways import cancel_stripe_subscription
+
+        mock_post.return_value = Mock(
+            status_code=200,
+            json=lambda: {'id': 'sub_live_1', 'cancel_at_period_end': True},
+        )
+        res = cancel_stripe_subscription('sub_live_1')
+        self.assertTrue(res['cancel_at_period_end'])
+        mock_post.assert_called_once_with(
+            'https://api.stripe.com/v1/subscriptions/sub_live_1',
+            auth=('sk_test_stripe', ''),
+            data={'cancel_at_period_end': 'true'},
+            timeout=15,
+        )
+
+    @override_settings(
+        DEBUG=False,
+        PAYSTACK_SECRET_KEY='sk_test_paystack',
+        FLUTTERWAVE_SECRET_KEY='FLWSECK_TEST-123',
+        STRIPE_WEBHOOK_SECRET='',
+    )
+    @patch('billing.gateways.requests.get')
+    def test_verify_edge_cases_and_stripe_missing_webhook_secret(self, mock_get):
+        from billing.gateways import GatewayVerificationError, parse_webhook, verify_payment
+
+        # Underpaid Paystack response rejected
+        mock_get.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'status': True,
+                'data': {
+                    'status': 'success',
+                    'reference': 'ps_low',
+                    'amount': 50000,
+                    'currency': 'NGN',
+                    'metadata': {'user_id': str(self.user.id)},
+                },
+            },
+        )
+        with self.assertRaises(GatewayVerificationError):
+            verify_payment(
+                'paystack',
+                self.user,
+                {'reference': 'ps_low'},
+                expected_amount=Decimal('12000.00'),
+                expected_currency='NGN',
+            )
+
+        # Wrong currency Paystack response rejected
+        mock_get.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'status': True,
+                'data': {
+                    'status': 'success',
+                    'reference': 'ps_usd',
+                    'amount': 1200000,
+                    'currency': 'USD',
+                    'metadata': {'user_id': str(self.user.id)},
+                },
+            },
+        )
+        with self.assertRaises(GatewayVerificationError):
+            verify_payment(
+                'paystack',
+                self.user,
+                {'reference': 'ps_usd'},
+                expected_amount=Decimal('12000.00'),
+                expected_currency='NGN',
+            )
+
+        # Flutterwave fallback by tx_ref uses /verify_by_reference
+        mock_get.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'status': 'success',
+                'data': {
+                    'id': 1122,
+                    'status': 'successful',
+                    'tx_ref': 'flw_by_ref',
+                    'amount': 12.0,
+                    'currency': 'USD',
+                    'meta': {'user_id': str(self.user.id), 'plan_id': str(self.monthly_plan.id)},
+                },
+            },
+        )
+        flw_res = verify_payment(
+            'flutterwave',
+            self.user,
+            {'tx_ref': 'flw_by_ref'},
+            expected_amount=Decimal('12.00'),
+            expected_currency='USD',
+        )
+        self.assertEqual(flw_res['provider_payment_id'], 'flw_by_ref')
+        mock_get.assert_called_with(
+            'https://api.flutterwave.com/v3/transactions/verify_by_reference',
+            params={'tx_ref': 'flw_by_ref'},
+            headers={'Authorization': 'Bearer FLWSECK_TEST-123'},
+            timeout=15,
+        )
+
+        # Stripe webhook with missing STRIPE_WEBHOOK_SECRET fails closed
+        req_stripe = self.factory.post(
+            '/api/billing/webhooks/stripe/',
+            data=b'{}',
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=f't={int(time.time())},v1=abc',
+        )
+        with self.assertRaises(GatewayVerificationError):
+            parse_webhook('stripe', req_stripe)
+
+
