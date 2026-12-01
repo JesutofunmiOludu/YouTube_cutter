@@ -798,10 +798,22 @@ export default function PricingPage() {
 
   const handledCallbackKeyRef = useRef<string | null>(null)
   const unauthCallbackWarnedRef = useRef<string | null>(null)
+  const isMountedRef = useRef(true)
+  const subFetchSeqRef = useRef(0)
+  const skipNextSubFetchRef = useRef(false)
 
-  const isPremium = user?.subscription_tier === 'premium'
+  const userId = user?.id
+  const userTier = user?.subscription_tier
+  const isPremium = userTier === 'premium'
   const countryOverride = router.isReady ? getQueryString(router.query.country) : undefined
   const pricing = resolvePricingFromContext(billingContext)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
 
   const fetchBillingContext = useCallback(async () => {
     if (!router.isReady) return
@@ -811,43 +823,83 @@ export default function PricingPage() {
       const res = await apiClient.get<BillingContextResponse>('/billing/context/', {
         params: countryOverride ? { country: countryOverride } : undefined,
       })
+      if (!isMountedRef.current) return
       setBillingContext(res.data)
     } catch (err: unknown) {
+      if (!isMountedRef.current) return
       setContextError(getApiErrorMessage(err, 'Could not load regional pricing.'))
     } finally {
-      setContextLoading(false)
+      if (isMountedRef.current) {
+        setContextLoading(false)
+      }
     }
   }, [router.isReady, countryOverride])
 
   const fetchSubscription = useCallback(async () => {
-    if (!user || user.subscription_tier !== 'premium') {
+    if (!userId || userTier !== 'premium') {
       setSubscription(null)
       return
     }
+    const seq = ++subFetchSeqRef.current
+    const isStale = () => !isMountedRef.current || subFetchSeqRef.current !== seq
+
     setSubLoading(true)
     setSubError(null)
     try {
       const res = await apiClient.get('/billing/subscription/')
-      setSubscription(extractSubscription(res.data))
+      if (isStale()) return
+
+      const extracted = extractSubscription(res.data)
+      if (extracted === null && useAuthStore.getState().user?.subscription_tier === 'premium') {
+        const meRes = await apiClient.get<User>('/auth/me/')
+        if (isStale()) return
+
+        if (meRes.data && typeof meRes.data === 'object') {
+          const { updateUser: syncUser, setCredits: syncCredits } = useAuthStore.getState()
+          syncUser(meRes.data)
+          if (typeof meRes.data.credits_balance === 'number') {
+            syncCredits(meRes.data.credits_balance)
+          }
+        }
+      }
+
+      setSubscription(extracted)
     } catch (err: unknown) {
+      if (isStale()) return
       setSubError(getApiErrorMessage(err, 'Could not load subscription details.'))
     } finally {
-      setSubLoading(false)
+      if (!isStale()) {
+        setSubLoading(false)
+      }
     }
-  }, [user])
+  }, [userId, userTier])
 
   useEffect(() => {
     void fetchBillingContext()
   }, [fetchBillingContext])
 
   useEffect(() => {
-    if (user && isPremium) {
+    if (userId && isPremium) {
+      if (skipNextSubFetchRef.current) {
+        skipNextSubFetchRef.current = false
+        return () => {
+          subFetchSeqRef.current += 1
+        }
+      }
       void fetchSubscription()
-    } else {
-      setSubscription(null)
-      setSubError(null)
+      return () => {
+        subFetchSeqRef.current += 1
+      }
     }
-  }, [user, isPremium, fetchSubscription])
+
+    subFetchSeqRef.current += 1
+    setSubscription(null)
+    setSubError(null)
+    setSubLoading(false)
+    return () => {
+      subFetchSeqRef.current += 1
+    }
+  }, [userId, isPremium, fetchSubscription])
 
   useEffect(() => {
     if (!router.isReady) return
@@ -879,7 +931,7 @@ export default function PricingPage() {
       return
     }
 
-    if (!user) {
+    if (!userId) {
       if (!authLoading && unauthCallbackWarnedRef.current !== callbackKey) {
         unauthCallbackWarnedRef.current = callbackKey
         toast.info('Please sign in to verify your payment.')
@@ -898,17 +950,34 @@ export default function PricingPage() {
           credits_balance: number
           activated:       boolean
         }>('/billing/verify/', payload)
+        if (!isMountedRef.current) return
 
         const verifiedSub = extractSubscription(verifyRes.data)
+        const wasAlreadyPremium = useAuthStore.getState().user?.subscription_tier === 'premium'
         try {
           const [meRes, subRes] = await Promise.all([
             apiClient.get<User>('/auth/me/'),
             apiClient.get('/billing/subscription/'),
           ])
+          if (!isMountedRef.current) return
+
+          const resolvedSub = extractSubscription(subRes.data) ?? verifiedSub
+          subFetchSeqRef.current += 1
+          if (resolvedSub && !wasAlreadyPremium && meRes.data.subscription_tier === 'premium') {
+            skipNextSubFetchRef.current = true
+          }
           updateUser(meRes.data)
           setCredits(meRes.data.credits_balance ?? verifyRes.data.credits_balance ?? 100)
-          setSubscription(extractSubscription(subRes.data) ?? verifiedSub)
+          setSubscription(resolvedSub)
+          setSubError(null)
+          setSubLoading(false)
         } catch {
+          if (!isMountedRef.current) return
+
+          subFetchSeqRef.current += 1
+          if (verifiedSub && !wasAlreadyPremium) {
+            skipNextSubFetchRef.current = true
+          }
           updateUser({
             subscription_tier: 'premium',
             ...(typeof verifyRes.data?.credits_balance === 'number'
@@ -920,22 +989,27 @@ export default function PricingPage() {
           }
           if (verifiedSub) {
             setSubscription(verifiedSub)
+            setSubError(null)
           }
+          setSubLoading(false)
         }
 
         toast.success('Welcome to ClipMide Premium! Your account has been upgraded.')
       } catch (err: unknown) {
+        if (!isMountedRef.current) return
         toast.error(
           getApiErrorMessage(err, 'Payment verification failed. Please contact support if you were charged.'),
         )
       } finally {
-        setIsVerifyingPayment(false)
-        void router.replace('/pricing', undefined, { shallow: true })
+        if (isMountedRef.current) {
+          setIsVerifyingPayment(false)
+          void router.replace('/pricing', undefined, { shallow: true })
+        }
       }
     }
 
     void verifyCheckoutCallback()
-  }, [router, router.isReady, router.query, user, authLoading, toast, updateUser, setCredits])
+  }, [router, router.isReady, router.query, userId, authLoading, toast, updateUser, setCredits])
 
   const handleCheckout = async (cycle: BillingCycle) => {
     if (!user) {
@@ -983,20 +1057,26 @@ export default function PricingPage() {
       const res = await apiClient.post<{ subscription: Subscription; detail?: string }>(
         '/billing/cancel/',
       )
+      if (!isMountedRef.current) return
       const updated = extractSubscription(res.data)
       if (updated) {
+        subFetchSeqRef.current += 1
         setSubscription(updated)
       } else {
         await fetchSubscription()
+        if (!isMountedRef.current) return
       }
       setShowCancelModal(false)
       toast.success(
         res.data?.detail ?? 'Subscription scheduled for cancellation at the end of the current period.',
       )
     } catch (err: unknown) {
+      if (!isMountedRef.current) return
       toast.error(getApiErrorMessage(err, 'Failed to cancel subscription. Please try again.'))
     } finally {
-      setIsCancellingSub(false)
+      if (isMountedRef.current) {
+        setIsCancellingSub(false)
+      }
     }
   }
 
