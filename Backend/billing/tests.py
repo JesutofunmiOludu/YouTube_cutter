@@ -24,7 +24,7 @@ from django.utils import timezone
 import requests
 from rest_framework.test import APIClient
 
-from billing.models import SubscriptionPlan, Subscription, UsageSummary
+from billing.models import Payment, SubscriptionPlan, Subscription, UsageSummary
 from billing.serializers import SubscriptionPlanSerializer, SubscriptionSerializer
 from billing.services import UsageService, FREE_LIMITS
 
@@ -1517,5 +1517,746 @@ class GatewayAdapterTests(TestCase):
         )
         with self.assertRaises(GatewayVerificationError):
             parse_webhook('stripe', req_stripe)
+
+
+class BillingEndpointsTests(TestCase):
+
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user(
+            email='verified@vidmind.ai',
+            password='password123',
+            first_name='Verified',
+            last_name='User',
+            is_verified=True,
+        )
+        self.unverified_user = User.objects.create_user(
+            email='unverified@vidmind.ai',
+            password='password123',
+            first_name='Unverified',
+            last_name='User',
+            is_verified=False,
+        )
+        self.other_user = User.objects.create_user(
+            email='otherbuyer@vidmind.ai',
+            password='password123',
+            first_name='Other',
+            last_name='Buyer',
+            is_verified=True,
+        )
+        self.anon_client = APIClient()
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        self.monthly_plan = SubscriptionPlan.objects.get(name='premium', billing_cycle='monthly')
+        self.yearly_plan = SubscriptionPlan.objects.get(name='premium', billing_cycle='yearly')
+
+    @staticmethod
+    def _sign_stripe(raw_body: bytes, ts: int, secret: str = 'whsec_test_secret') -> str:
+        signed = f'{ts}.'.encode('utf-8') + raw_body
+        digest = hmac.new(secret.encode('utf-8'), signed, hashlib.sha256).hexdigest()
+        return f't={ts},v1={digest}'
+
+    @override_settings(
+        DEBUG=True,
+        INTERNAL_IPS=[],
+        BILLING_TRUST_CLOUDFLARE_HEADERS=True,
+        BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+        BILLING_DEFAULT_COUNTRY='US',
+        PAYSTACK_SECRET_KEY='',
+        FLUTTERWAVE_SECRET_KEY='',
+        STRIPE_SECRET_KEY='',
+    )
+    def test_billing_context_unauthenticated_geo_and_persists_trusted_country(self):
+        url = reverse('billing-context')
+
+        # Unauthenticated Nigeria visitor via trusted CF header -> paystack/NGN, simulated_mode=True
+        resp_ng = self.anon_client.get(url, HTTP_CF_IPCOUNTRY='NG')
+        self.assertEqual(resp_ng.status_code, 200)
+        self.assertEqual(set(resp_ng.data.keys()), {
+            'country_code', 'provider', 'currency', 'is_recurring', 'simulated_mode', 'plans',
+        })
+        self.assertEqual(resp_ng.data['country_code'], 'NG')
+        self.assertEqual(resp_ng.data['provider'], 'paystack')
+        self.assertEqual(resp_ng.data['currency'], 'NGN')
+        self.assertFalse(resp_ng.data['is_recurring'])
+        self.assertTrue(resp_ng.data['simulated_mode'])
+        self.assertEqual(len(resp_ng.data['plans']), 3)
+        self.assertEqual(
+            [(p['name'], p['billing_cycle']) for p in resp_ng.data['plans']],
+            [('free', 'monthly'), ('premium', 'monthly'), ('premium', 'yearly')],
+        )
+        self.assertEqual(resp_ng.data['plans'][1]['price_ngn'], '12000.00')
+        self.assertEqual(resp_ng.data['plans'][2]['price_ngn'], '96000.00')
+
+        # Unauthenticated US visitor -> stripe/USD, is_recurring=True
+        resp_us = self.anon_client.get(url, HTTP_CF_IPCOUNTRY='US')
+        self.assertEqual(resp_us.status_code, 200)
+        self.assertEqual(resp_us.data['country_code'], 'US')
+        self.assertEqual(resp_us.data['provider'], 'stripe')
+        self.assertEqual(resp_us.data['currency'], 'USD')
+        self.assertTrue(resp_us.data['is_recurring'])
+        self.assertTrue(resp_us.data['simulated_mode'])
+        self.assertEqual(resp_us.data['plans'][1]['price_usd'], '12.00')
+        self.assertEqual(resp_us.data['plans'][2]['price_usd'], '96.00')
+
+        # DEBUG ?country=NG override does not persist to authenticated user.country_code
+        resp_override = self.client.get(f'{url}?country=NG', HTTP_CF_IPCOUNTRY='US')
+        self.assertEqual(resp_override.status_code, 200)
+        self.assertEqual(resp_override.data['country_code'], 'NG')
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.country_code, '')
+
+        # Trusted network country persists when user.country_code is blank
+        resp_trusted = self.client.get(url, HTTP_CF_IPCOUNTRY='NG')
+        self.assertEqual(resp_trusted.status_code, 200)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.country_code, 'NG')
+
+    @override_settings(
+        DEBUG=True,
+        INTERNAL_IPS=[],
+        BILLING_TRUST_CLOUDFLARE_HEADERS=False,
+        BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+        BILLING_DEFAULT_COUNTRY='US',
+        STRIPE_SECRET_KEY='',
+        PAYSTACK_SECRET_KEY='',
+    )
+    def test_checkout_gates_spoofing_and_missing_key_503(self):
+        url = reverse('billing-checkout')
+
+        # 1. Unauthenticated rejected (401)
+        self.assertEqual(self.anon_client.post(url, {'billing_cycle': 'monthly'}, format='json').status_code, 401)
+
+        # 2. Unverified user rejected with 403
+        unverified_client = APIClient()
+        unverified_client.force_authenticate(user=self.unverified_user)
+        resp_unverified = unverified_client.post(url, {'billing_cycle': 'monthly'}, format='json')
+        self.assertEqual(resp_unverified.status_code, 403)
+        self.assertIn('verify', resp_unverified.data['detail'].lower())
+
+        # 3. Invalid billing_cycle rejected with 400
+        resp_bad_cycle = self.client.post(url, {'billing_cycle': 'weekly'}, format='json')
+        self.assertEqual(resp_bad_cycle.status_code, 400)
+
+        # 4. Spoofed provider/currency/amount ignored when resolved country is US -> forces stripe/USD/12.00
+        resp_spoof = self.client.post(
+            url,
+            {
+                'billing_cycle': 'monthly',
+                'provider': 'paystack',
+                'currency': 'NGN',
+                'amount': '1.00',
+            },
+            format='json',
+        )
+        self.assertEqual(resp_spoof.status_code, 200)
+        self.assertEqual(resp_spoof.data['provider'], 'stripe')
+        self.assertEqual(resp_spoof.data['currency'], 'USD')
+        self.assertEqual(Decimal(str(resp_spoof.data['amount'])), Decimal('12.00'))
+        self.assertTrue(resp_spoof.data['reference'].startswith('cm_'))
+        self.assertIn('provider=stripe', resp_spoof.data['checkout_url'])
+
+        # 5. DEBUG=False with missing Stripe key returns 503
+        with override_settings(DEBUG=False, STRIPE_SECRET_KEY=''):
+            resp_503 = self.client.post(url, {'billing_cycle': 'monthly'}, format='json')
+            self.assertEqual(resp_503.status_code, 503)
+
+    @override_settings(
+        DEBUG=True,
+        INTERNAL_IPS=[],
+        BILLING_TRUST_CLOUDFLARE_HEADERS=True,
+        BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+        BILLING_DEFAULT_COUNTRY='US',
+        PAYSTACK_SECRET_KEY='sk_test_paystack',
+        FLUTTERWAVE_SECRET_KEY='',
+        STRIPE_SECRET_KEY='',
+    )
+    def test_simulated_checkout_verify_round_trip_and_idempotency_with_webhook(self):
+        # Clear PAYSTACK_SECRET_KEY inside test to keep simulated mode for NG
+        with override_settings(PAYSTACK_SECRET_KEY=''):
+            checkout_resp = self.client.post(
+                f"{reverse('billing-checkout')}?country=NG",
+                {'billing_cycle': 'monthly'},
+                format='json',
+            )
+        self.assertEqual(checkout_resp.status_code, 200)
+        self.assertEqual(checkout_resp.data['provider'], 'paystack')
+        self.assertEqual(checkout_resp.data['currency'], 'NGN')
+        self.assertEqual(Decimal(str(checkout_resp.data['amount'])), Decimal('12000.00'))
+
+        query = parse_qs(urlparse(checkout_resp.data['checkout_url']).query)
+        sim_token = query['sim_token'][0]
+        reference = query['reference'][0]
+
+        # Another user attempting to verify this sim_token gets 403
+        other_client = APIClient()
+        other_client.force_authenticate(user=self.other_user)
+        with override_settings(PAYSTACK_SECRET_KEY=''):
+            resp_other = other_client.post(
+                reverse('billing-verify'),
+                {'provider': 'paystack', 'reference': reference, 'sim_token': sim_token},
+                format='json',
+            )
+        self.assertEqual(resp_other.status_code, 403)
+        self.assertEqual(Payment.objects.count(), 0)
+
+        # Tampered sim_token returns 400
+        with override_settings(PAYSTACK_SECRET_KEY=''):
+            resp_tampered = self.client.post(
+                reverse('billing-verify'),
+                {'provider': 'paystack', 'reference': reference, 'sim_token': sim_token + 'x'},
+                format='json',
+            )
+        self.assertEqual(resp_tampered.status_code, 400)
+
+        # Valid verify activates subscription, creates 1 Payment, sets credits_balance=100, credits_reset_at
+        before = timezone.now()
+        with override_settings(PAYSTACK_SECRET_KEY=''):
+            verify_resp = self.client.post(
+                reverse('billing-verify'),
+                {'provider': 'paystack', 'reference': reference, 'sim_token': sim_token},
+                format='json',
+            )
+        self.assertEqual(verify_resp.status_code, 200)
+        self.assertTrue(verify_resp.data['activated'])
+        self.assertEqual(verify_resp.data['credits_balance'], 100)
+        self.assertEqual(verify_resp.data['subscription']['status'], 'active')
+        self.assertFalse(verify_resp.data['subscription']['is_recurring'])
+
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credits_balance, 100)
+        self.assertTrue(UsageService.is_premium(self.user))
+        self.assertEqual(Payment.objects.count(), 1)
+        sub = Subscription.objects.get(user=self.user, status=Subscription.Status.ACTIVE)
+        self.assertIsNotNone(sub.credits_reset_at)
+        self.assertGreaterEqual(sub.credits_reset_at, before + timedelta(days=29, hours=23))
+        original_period_end = sub.current_period_end
+
+        # Verify SubscriptionView & CreditsBalanceView reflect active sub
+        sub_view_resp = self.client.get(reverse('billing-subscription'))
+        self.assertEqual(sub_view_resp.status_code, 200)
+        self.assertEqual(sub_view_resp.data['id'], str(sub.id))
+        credits_view_resp = self.client.get(reverse('billing-credits'))
+        self.assertEqual(credits_view_resp.status_code, 200)
+        self.assertEqual(credits_view_resp.data['monthly_allowance'], 100)
+
+        # Deduct 1 credit before duplicate verify/webhook to ensure no double top-up
+        UsageService.check_and_deduct_credits(self.user, 1, 'deep_research')
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credits_balance, 99)
+
+        # Calling verify/ again is idempotent
+        with override_settings(PAYSTACK_SECRET_KEY=''):
+            verify_again = self.client.post(
+                reverse('billing-verify'),
+                {'provider': 'paystack', 'reference': reference, 'sim_token': sim_token},
+                format='json',
+            )
+        self.assertEqual(verify_again.status_code, 200)
+        self.assertFalse(verify_again.data['activated'])
+        self.assertEqual(verify_again.data['credits_balance'], 99)
+        self.assertEqual(Payment.objects.count(), 1)
+        sub.refresh_from_db()
+        self.assertEqual(sub.current_period_end, original_period_end)
+
+        # Firing Paystack webhook with the same provider_payment_id is also idempotent
+        wh_body = json.dumps({
+            'event': 'charge.success',
+            'data': {
+                'status': 'success',
+                'reference': reference,
+                'amount': 1200000,
+                'currency': 'NGN',
+                'customer': {'customer_code': 'CUS_1'},
+                'metadata': {
+                    'user_id': str(self.user.id),
+                    'plan_id': str(self.monthly_plan.id),
+                },
+            },
+        }).encode('utf-8')
+        wh_sig = hmac.new(b'sk_test_paystack', wh_body, hashlib.sha512).hexdigest()
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        wh_resp = csrf_client.post(
+            reverse('billing-webhook', kwargs={'provider': 'paystack'}),
+            data=wh_body,
+            content_type='application/json',
+            HTTP_X_PAYSTACK_SIGNATURE=wh_sig,
+        )
+        self.assertEqual(wh_resp.status_code, 200)
+        self.assertEqual(Payment.objects.count(), 1)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credits_balance, 99)
+        sub.refresh_from_db()
+        self.assertEqual(sub.current_period_end, original_period_end)
+
+    @override_settings(
+        DEBUG=True,
+        INTERNAL_IPS=[],
+        BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+        PAYSTACK_SECRET_KEY='',
+        STRIPE_SECRET_KEY='',
+    )
+    def test_repurchase_paystack_fixed_pass_extends_from_previous_period_end(self):
+        # First purchase
+        c1 = self.client.post(
+            f"{reverse('billing-checkout')}?country=NG",
+            {'billing_cycle': 'monthly'},
+            format='json',
+        )
+        q1 = parse_qs(urlparse(c1.data['checkout_url']).query)
+        v1 = self.client.post(
+            reverse('billing-verify'),
+            {'provider': 'paystack', 'reference': q1['reference'][0], 'sim_token': q1['sim_token'][0]},
+            format='json',
+        )
+        self.assertEqual(v1.status_code, 200)
+        first_sub = Subscription.objects.get(user=self.user, status=Subscription.Status.ACTIVE)
+        first_end = first_sub.current_period_end
+
+        # Second purchase extends from first_end + 30 days and cancels superseded active sub
+        c2 = self.client.post(
+            f"{reverse('billing-checkout')}?country=NG",
+            {'billing_cycle': 'monthly'},
+            format='json',
+        )
+        q2 = parse_qs(urlparse(c2.data['checkout_url']).query)
+        v2 = self.client.post(
+            reverse('billing-verify'),
+            {'provider': 'paystack', 'reference': q2['reference'][0], 'sim_token': q2['sim_token'][0]},
+            format='json',
+        )
+        self.assertEqual(v2.status_code, 200)
+        self.assertTrue(v2.data['activated'])
+
+        first_sub.refresh_from_db()
+        self.assertEqual(first_sub.status, Subscription.Status.CANCELLED)
+        self.assertIsNotNone(first_sub.cancelled_at)
+
+        active_subs = Subscription.objects.filter(user=self.user, status=Subscription.Status.ACTIVE)
+        self.assertEqual(active_subs.count(), 1)
+        new_sub = active_subs.first()
+        self.assertEqual(new_sub.current_period_end, first_end + timedelta(days=30))
+        self.assertEqual(Payment.objects.count(), 2)
+
+    @override_settings(
+        DEBUG=True,
+        INTERNAL_IPS=[],
+        BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+        PAYSTACK_SECRET_KEY='',
+        STRIPE_SECRET_KEY='',
+    )
+    def test_cancel_paystack_400_and_stripe_recurring_cancel_keeps_access_until_period_end(self):
+        # Paystack fixed pass -> cancel returns 400
+        c_ps = self.client.post(
+            f"{reverse('billing-checkout')}?country=NG",
+            {'billing_cycle': 'monthly'},
+            format='json',
+        )
+        q_ps = parse_qs(urlparse(c_ps.data['checkout_url']).query)
+        self.client.post(
+            reverse('billing-verify'),
+            {'provider': 'paystack', 'reference': q_ps['reference'][0], 'sim_token': q_ps['sim_token'][0]},
+            format='json',
+        )
+        cancel_ps = self.client.post(reverse('billing-cancel'), {}, format='json')
+        self.assertEqual(cancel_ps.status_code, 400)
+        self.assertIn('fixed-term', cancel_ps.data['detail'].lower())
+
+        # Switch to active Stripe recurring subscription
+        c_st = self.client.post(
+            f"{reverse('billing-checkout')}?country=US",
+            {'billing_cycle': 'monthly'},
+            format='json',
+        )
+        q_st = parse_qs(urlparse(c_st.data['checkout_url']).query)
+        v_st = self.client.post(
+            reverse('billing-verify'),
+            {'provider': 'stripe', 'reference': q_st['reference'][0], 'sim_token': q_st['sim_token'][0]},
+            format='json',
+        )
+        self.assertEqual(v_st.status_code, 200)
+        stripe_sub = Subscription.objects.get(user=self.user, status=Subscription.Status.ACTIVE)
+        self.assertTrue(stripe_sub.is_recurring)
+
+        with patch('billing.services.cancel_stripe_subscription', return_value={'cancel_at_period_end': True}) as mock_cancel:
+            cancel_st = self.client.post(reverse('billing-cancel'), {}, format='json')
+            self.assertEqual(cancel_st.status_code, 200)
+            mock_cancel.assert_called_once_with(stripe_sub.provider_subscription_id)
+
+            # Second cancel call is idempotent without calling Stripe again
+            cancel_st_again = self.client.post(reverse('billing-cancel'), {}, format='json')
+            self.assertEqual(cancel_st_again.status_code, 200)
+            self.assertEqual(mock_cancel.call_count, 1)
+
+        stripe_sub.refresh_from_db()
+        self.assertIsNotNone(stripe_sub.cancelled_at)
+        self.assertEqual(stripe_sub.status, Subscription.Status.ACTIVE)
+        self.assertTrue(UsageService.is_premium(self.user))
+
+    @override_settings(
+        DEBUG=False,
+        STRIPE_SECRET_KEY='sk_test_stripe',
+        STRIPE_WEBHOOK_SECRET='whsec_test_secret',
+    )
+    def test_stripe_webhooks_renewal_past_due_and_deleted(self):
+        wh_url = reverse('billing-webhook', kwargs={'provider': 'stripe'})
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        now_ts = int(time.time())
+        initial_end_ts = now_ts + 86400 * 30
+        renewed_end_ts = now_ts + 86400 * 60
+
+        # Invalid signature -> 400
+        bad_body = json.dumps({'type': 'checkout.session.completed', 'data': {'object': {}}}).encode('utf-8')
+        bad_resp = csrf_client.post(
+            wh_url,
+            data=bad_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=f't={now_ts},v1=deadbeef',
+        )
+        self.assertEqual(bad_resp.status_code, 400)
+
+        # 1. checkout.session.completed activates subscription
+        checkout_body = json.dumps({
+            'type': 'checkout.session.completed',
+            'data': {
+                'object': {
+                    'id': 'cs_wh_live_1',
+                    'client_reference_id': 'cm_wh_st_1',
+                    'payment_status': 'paid',
+                    'amount_total': 1200,
+                    'currency': 'usd',
+                    'customer': 'cus_wh_1',
+                    'subscription': {
+                        'id': 'sub_wh_1',
+                        'current_period_end': initial_end_ts,
+                    },
+                    'metadata': {
+                        'user_id': str(self.user.id),
+                        'plan_id': str(self.monthly_plan.id),
+                        'reference': 'cm_wh_st_1',
+                    },
+                },
+            },
+        }).encode('utf-8')
+        r_chk = csrf_client.post(
+            wh_url,
+            data=checkout_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=self._sign_stripe(checkout_body, now_ts),
+        )
+        self.assertEqual(r_chk.status_code, 200)
+        sub = Subscription.objects.get(provider_subscription_id='sub_wh_1')
+        self.assertEqual(sub.status, Subscription.Status.ACTIVE)
+        self.assertTrue(UsageService.is_premium(self.user))
+        self.assertEqual(Payment.objects.count(), 1)
+
+        # 2. invoice.payment_succeeded extends period and creates renewal payment (idempotently)
+        renewal_body = json.dumps({
+            'type': 'invoice.payment_succeeded',
+            'data': {
+                'object': {
+                    'id': 'in_wh_renew_1',
+                    'billing_reason': 'subscription_cycle',
+                    'amount_paid': 1200,
+                    'currency': 'usd',
+                    'customer': 'cus_wh_1',
+                    'subscription': 'sub_wh_1',
+                    'lines': {'data': [{'period': {'end': renewed_end_ts}}]},
+                },
+            },
+        }).encode('utf-8')
+        r_ren1 = csrf_client.post(
+            wh_url,
+            data=renewal_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=self._sign_stripe(renewal_body, now_ts),
+        )
+        self.assertEqual(r_ren1.status_code, 200)
+        r_ren2 = csrf_client.post(
+            wh_url,
+            data=renewal_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=self._sign_stripe(renewal_body, now_ts),
+        )
+        self.assertEqual(r_ren2.status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.current_period_end, datetime.fromtimestamp(renewed_end_ts, tz=dt_timezone.utc))
+        self.assertEqual(Payment.objects.count(), 2)
+
+        # 3. invoice.payment_failed sets status=past_due & revokes premium access
+        failed_body = json.dumps({
+            'type': 'invoice.payment_failed',
+            'data': {
+                'object': {
+                    'id': 'in_wh_fail_1',
+                    'amount_due': 1200,
+                    'currency': 'usd',
+                    'customer': 'cus_wh_1',
+                    'subscription': 'sub_wh_1',
+                },
+            },
+        }).encode('utf-8')
+        r_fail = csrf_client.post(
+            wh_url,
+            data=failed_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=self._sign_stripe(failed_body, now_ts),
+        )
+        self.assertEqual(r_fail.status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, Subscription.Status.PAST_DUE)
+        self.assertFalse(UsageService.is_premium(self.user))
+
+        # 4. customer.subscription.deleted sets status=cancelled
+        deleted_body = json.dumps({
+            'type': 'customer.subscription.deleted',
+            'data': {
+                'object': {
+                    'id': 'sub_wh_1',
+                    'customer': 'cus_wh_1',
+                    'current_period_end': renewed_end_ts,
+                },
+            },
+        }).encode('utf-8')
+        r_del = csrf_client.post(
+            wh_url,
+            data=deleted_body,
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE=self._sign_stripe(deleted_body, now_ts),
+        )
+        self.assertEqual(r_del.status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, Subscription.Status.CANCELLED)
+        self.assertIsNotNone(sub.cancelled_at)
+        self.assertFalse(UsageService.is_premium(self.user))
+
+    def test_subscription_view_ignores_expired_and_credits_view_reads_plan_allowance(self):
+        now = timezone.now()
+        # Expired ACTIVE subscription should not be returned by /subscription/ and should give 10 allowance
+        Subscription.objects.create(
+            user=self.user,
+            plan=self.monthly_plan,
+            status=Subscription.Status.ACTIVE,
+            payment_provider=Subscription.PaymentProvider.PAYSTACK,
+            current_period_start=now - timedelta(days=31),
+            current_period_end=now - timedelta(minutes=1),
+        )
+        sub_resp = self.client.get(reverse('billing-subscription'))
+        self.assertEqual(sub_resp.status_code, 200)
+        self.assertEqual(sub_resp.data, {'subscription': None, 'plan': 'free'})
+
+        cred_resp = self.client.get(reverse('billing-credits'))
+        self.assertEqual(cred_resp.status_code, 200)
+        self.assertEqual(cred_resp.data['subscription_tier'], 'free')
+        self.assertEqual(cred_resp.data['monthly_allowance'], 10)
+
+        # Active unexpired custom-allowance plan returns its plan's monthly_credits_allowance
+        custom_plan = SubscriptionPlan.objects.create(
+            name='premium',
+            billing_cycle='custom_test',
+            price_usd=Decimal('25.00'),
+            price_ngn=Decimal('25000.00'),
+            monthly_credits_allowance=250,
+        )
+        Subscription.objects.create(
+            user=self.user,
+            plan=custom_plan,
+            status=Subscription.Status.ACTIVE,
+            payment_provider=Subscription.PaymentProvider.PAYSTACK,
+            current_period_start=now,
+            current_period_end=now + timedelta(days=30),
+        )
+        cred_custom = self.client.get(reverse('billing-credits'))
+        self.assertEqual(cred_custom.status_code, 200)
+        self.assertEqual(cred_custom.data['subscription_tier'], 'premium')
+        self.assertEqual(cred_custom.data['monthly_allowance'], 250)
+
+        # Staff user without an active subscription falls back to 100 monthly_allowance
+        staff_user = User.objects.create_user(
+            email='staff@vidmind.ai',
+            password='password123',
+            first_name='Staff',
+            last_name='User',
+            is_staff=True,
+        )
+        staff_client = APIClient()
+        staff_client.force_authenticate(user=staff_user)
+        staff_cred = staff_client.get(reverse('billing-credits'))
+        self.assertEqual(staff_cred.status_code, 200)
+        self.assertEqual(staff_cred.data['subscription_tier'], 'premium')
+        self.assertEqual(staff_cred.data['monthly_allowance'], 100)
+
+    @override_settings(
+        DEBUG=False,
+        BILLING_TRUST_CLOUDFLARE_HEADERS=True,
+        FLUTTERWAVE_SECRET_KEY='FLWSECK_TEST-123',
+        FLUTTERWAVE_WEBHOOK_HASH='flw_hash_secret',
+        PAYSTACK_SECRET_KEY='sk_test_paystack',
+    )
+    @patch('billing.gateways.requests.get')
+    def test_flutterwave_context_webhook_before_verify_and_edge_cases(self, mock_get):
+        # Context for KE routes to flutterwave / USD / non-recurring
+        ctx_ke = self.anon_client.get(reverse('billing-context'), HTTP_CF_IPCOUNTRY='KE')
+        self.assertEqual(ctx_ke.status_code, 200)
+        self.assertEqual(ctx_ke.data['provider'], 'flutterwave')
+        self.assertEqual(ctx_ke.data['currency'], 'USD')
+        self.assertFalse(ctx_ke.data['is_recurring'])
+        self.assertFalse(ctx_ke.data['simulated_mode'])
+
+        # Unrelated webhook event returns 200 ignored even with bogus Authorization header
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        ignored_body = json.dumps({'event': 'transfer.success', 'data': {}}).encode('utf-8')
+        ignored_sig = hmac.new(b'sk_test_paystack', ignored_body, hashlib.sha512).hexdigest()
+        resp_ignored = csrf_client.post(
+            reverse('billing-webhook', kwargs={'provider': 'paystack'}),
+            data=ignored_body,
+            content_type='application/json',
+            HTTP_X_PAYSTACK_SIGNATURE=ignored_sig,
+            HTTP_AUTHORIZATION='Bearer bogus-invalid-token',
+        )
+        self.assertEqual(resp_ignored.status_code, 200)
+        self.assertEqual(resp_ignored.data['status'], 'ignored')
+
+        # Flutterwave webhook activates yearly subscription before redirect /verify/ arrives
+        mock_get.return_value = Mock(
+            status_code=200,
+            json=lambda: {
+                'status': 'success',
+                'data': {
+                    'id': 778899,
+                    'tx_ref': 'flw_yearly_1',
+                    'status': 'successful',
+                    'amount': 96.0,
+                    'currency': 'USD',
+                    'customer': {'id': 1122},
+                    'meta': {
+                        'user_id': str(self.user.id),
+                        'plan_id': str(self.yearly_plan.id),
+                        'billing_cycle': 'yearly',
+                    },
+                },
+            },
+        )
+        flw_body = json.dumps({
+            'event': 'charge.completed',
+            'data': {
+                'id': 778899,
+                'tx_ref': 'flw_yearly_1',
+                'status': 'successful',
+                'amount': 96.0,
+                'currency': 'USD',
+            },
+        }).encode('utf-8')
+        before = timezone.now()
+        wh_resp = csrf_client.post(
+            reverse('billing-webhook', kwargs={'provider': 'flutterwave'}),
+            data=flw_body,
+            content_type='application/json',
+            HTTP_VERIF_HASH='flw_hash_secret',
+        )
+        self.assertEqual(wh_resp.status_code, 200)
+        self.assertEqual(Payment.objects.count(), 1)
+        sub = Subscription.objects.get(user=self.user, status=Subscription.Status.ACTIVE)
+        self.assertGreaterEqual(sub.current_period_end, before + timedelta(days=364, hours=23))
+
+        # Redirect /verify/ afterwards is idempotent (activated=False)
+        verify_resp = self.client.post(
+            reverse('billing-verify'),
+            {'provider': 'flutterwave', 'transaction_id': '778899', 'tx_ref': 'flw_yearly_1'},
+            format='json',
+        )
+        self.assertEqual(verify_resp.status_code, 200)
+        self.assertFalse(verify_resp.data['activated'])
+        self.assertEqual(Payment.objects.count(), 1)
+
+        # Flutterwave pass cannot be cancelled (400)
+        cancel_flw = self.client.post(reverse('billing-cancel'), {}, format='json')
+        self.assertEqual(cancel_flw.status_code, 400)
+
+    def test_billing_service_reuse_sub_id_preserves_high_credits_and_error_statuses(self):
+        from billing.services import BillingService
+
+        # No active subscription -> cancel returns 404
+        resp_no_sub = self.client.post(reverse('billing-cancel'), {}, format='json')
+        self.assertEqual(resp_no_sub.status_code, 404)
+
+        # Existing high credits_balance is never lowered on activation
+        self.user.credits_balance = 150
+        self.user.save(update_fields=['credits_balance'])
+        sub1, created1 = BillingService.activate_or_extend_subscription(
+            user=self.user,
+            plan=self.monthly_plan,
+            provider='stripe',
+            provider_payment_id='pay_reuse_1',
+            amount=Decimal('12.00'),
+            currency='USD',
+            provider_subscription_id='sub_reuse_1',
+            provider_customer_id='cus_reuse_1',
+        )
+        self.assertTrue(created1)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credits_balance, 150)
+
+        # Missing Stripe key in DEBUG=False on cancel -> 503
+        with override_settings(DEBUG=False, STRIPE_SECRET_KEY=''):
+            resp_cancel_503 = self.client.post(reverse('billing-cancel'), {}, format='json')
+            self.assertEqual(resp_cancel_503.status_code, 503)
+
+        # Re-activating with the same provider_subscription_id updates without IntegrityError
+        BillingService.mark_cancelled(provider_subscription_id='sub_reuse_1')
+        sub2, created2 = BillingService.activate_or_extend_subscription(
+            user=self.user,
+            plan=self.yearly_plan,
+            provider='stripe',
+            provider_payment_id='pay_reuse_2',
+            amount=Decimal('96.00'),
+            currency='USD',
+            provider_subscription_id='sub_reuse_1',
+            provider_customer_id='cus_reuse_1',
+        )
+        self.assertTrue(created2)
+        self.assertEqual(sub2.pk, sub1.pk)
+        self.assertEqual(sub2.status, Subscription.Status.ACTIVE)
+        self.assertIsNone(sub2.cancelled_at)
+
+        # Verify endpoint edge cases: invalid provider (400), billing_cycle mismatch (400), DEBUG=False missing key (503)
+        self.assertEqual(
+            self.client.post(reverse('billing-verify'), {'provider': 'crypto'}, format='json').status_code,
+            400,
+        )
+        with override_settings(DEBUG=False, STRIPE_SECRET_KEY=''):
+            self.assertEqual(
+                self.client.post(
+                    reverse('billing-verify'),
+                    {'provider': 'stripe', 'session_id': 'cs_1'},
+                    format='json',
+                ).status_code,
+                503,
+            )
+        with override_settings(
+            DEBUG=True,
+            INTERNAL_IPS=[],
+            BILLING_ALLOW_SIMULATED_CHECKOUT=True,
+            STRIPE_SECRET_KEY='',
+        ):
+            chk = self.client.post(
+                f"{reverse('billing-checkout')}?country=US",
+                {'billing_cycle': 'monthly'},
+                format='json',
+            )
+            q = parse_qs(urlparse(chk.data['checkout_url']).query)
+            mismatch_resp = self.client.post(
+                reverse('billing-verify'),
+                {
+                    'provider': 'stripe',
+                    'billing_cycle': 'yearly',
+                    'reference': q['reference'][0],
+                    'sim_token': q['sim_token'][0],
+                },
+                format='json',
+            )
+            self.assertEqual(mismatch_resp.status_code, 400)
+
+
 
 

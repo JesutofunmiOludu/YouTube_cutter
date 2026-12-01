@@ -20,14 +20,17 @@ credits = UsageService.get_user_credits(request.user)
 from __future__ import annotations
 
 from datetime import timedelta
+from decimal import Decimal
 import logging
 from typing import TYPE_CHECKING
 
 from django.core.cache import cache
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Sum, F
 from django.utils import timezone
+
+from billing.gateways import cancel_stripe_subscription
 
 if TYPE_CHECKING:
     from django.contrib.auth import get_user_model
@@ -359,6 +362,394 @@ class UsageService:
             ).order_by('-created_at').first()
             if last_log:
                 last_log.delete()
+
+
+class BillingService:
+    """Service layer for subscription activation, renewal, webhook updates, and cancellation."""
+
+    @staticmethod
+    def _find_stripe_subscription_ref(
+        provider_subscription_id: str | None,
+        provider_customer_id: str | None = None,
+    ) -> tuple[object, object] | None:
+        from billing.models import Subscription
+
+        sub_id = (provider_subscription_id or '').strip()
+        if sub_id:
+            row = (
+                Subscription.objects.filter(provider_subscription_id=sub_id)
+                .values_list('id', 'user_id')
+                .first()
+            )
+            if row:
+                return row
+
+        cust_id = (provider_customer_id or '').strip()
+        if cust_id:
+            row = (
+                Subscription.objects.filter(
+                    payment_provider=Subscription.PaymentProvider.STRIPE,
+                    provider_customer_id=cust_id,
+                )
+                .order_by('-created_at')
+                .values_list('id', 'user_id')
+                .first()
+            )
+            if row:
+                return row
+        return None
+
+    @staticmethod
+    def _record_succeeded_payment(
+        *,
+        existing_payment,
+        subscription,
+        user,
+        amount: Decimal,
+        currency: str,
+        provider: str,
+        provider_payment_id: str,
+        raw_metadata: dict | None,
+        paid_at,
+    ):
+        from billing.models import Payment
+
+        amount_dec = Decimal(str(amount))
+        normalized_currency = str(currency or 'USD').strip().upper()
+        if existing_payment:
+            existing_payment.subscription = subscription
+            existing_payment.user = user
+            existing_payment.amount = amount_dec
+            existing_payment.currency = normalized_currency
+            existing_payment.payment_provider = provider
+            existing_payment.status = Payment.Status.SUCCEEDED
+            existing_payment.metadata = raw_metadata
+            existing_payment.paid_at = paid_at
+            existing_payment.save()
+            return existing_payment
+
+        return Payment.objects.create(
+            subscription=subscription,
+            user=user,
+            amount=amount_dec,
+            currency=normalized_currency,
+            payment_provider=provider,
+            provider_payment_id=provider_payment_id,
+            status=Payment.Status.SUCCEEDED,
+            metadata=raw_metadata,
+            paid_at=paid_at,
+        )
+
+    @staticmethod
+    def _grant_plan_credits(db_user, allowance: int) -> None:
+        new_balance = max(db_user.credits_balance, allowance)
+        if new_balance != db_user.credits_balance:
+            db_user.credits_balance = new_balance
+            db_user.save(update_fields=['credits_balance'])
+
+    @staticmethod
+    def activate_or_extend_subscription(
+        user,
+        plan,
+        provider: str,
+        provider_payment_id: str,
+        amount: Decimal,
+        currency: str,
+        period_start=None,
+        period_end=None,
+        provider_subscription_id: str | None = None,
+        provider_customer_id: str | None = None,
+        raw_metadata: dict | None = None,
+    ):
+        """
+        Idempotently activate or extend a user's subscription for a verified payment.
+        Returns (subscription, created) where created=False if payment was already processed.
+        """
+        from django.contrib.auth import get_user_model
+        from billing.models import Payment, Subscription
+
+        UserModel = get_user_model()
+        payment_id = str(provider_payment_id or '').strip()
+        if not payment_id:
+            raise ValueError('provider_payment_id is required.')
+
+        normalized_provider = str(provider or '').strip().lower()
+        normalized_currency = str(currency or '').strip().upper()
+        sub_id = str(provider_subscription_id or '').strip() or None
+        cust_id = str(provider_customer_id or '').strip() or None
+
+        with transaction.atomic():
+            db_user = UserModel.objects.select_for_update().get(pk=user.pk)
+
+            existing_payment = (
+                Payment.objects.select_for_update()
+                .select_related('subscription', 'subscription__plan')
+                .filter(provider_payment_id=payment_id)
+                .first()
+            )
+            if existing_payment and existing_payment.status == Payment.Status.SUCCEEDED:
+                user.credits_balance = db_user.credits_balance
+                return existing_payment.subscription, False
+
+            now = timezone.now()
+            start_at = period_start or now
+            term_delta = timedelta(days=365 if plan.billing_cycle == 'yearly' else 30)
+
+            active_subs = list(
+                Subscription.objects.select_for_update()
+                .filter(user=db_user, status=Subscription.Status.ACTIVE)
+                .order_by('-current_period_end', '-created_at')
+            )
+
+            if normalized_provider in (
+                Subscription.PaymentProvider.PAYSTACK,
+                Subscription.PaymentProvider.FLUTTERWAVE,
+            ) or not sub_id:
+                unexpired_ends = [s.current_period_end for s in active_subs if s.current_period_end > now]
+                base_end = max(unexpired_ends) if unexpired_ends else now
+                end_at = max(now, base_end) + term_delta
+            else:
+                end_at = period_end or (start_at + term_delta)
+
+            existing_by_sub_id = None
+            if sub_id:
+                existing_by_sub_id = (
+                    Subscription.objects.select_for_update()
+                    .filter(provider_subscription_id=sub_id)
+                    .first()
+                )
+                if existing_by_sub_id and existing_by_sub_id.user_id != db_user.pk:
+                    raise ValueError('Subscription id belongs to a different user.')
+
+            for active_sub in active_subs:
+                if existing_by_sub_id and active_sub.pk == existing_by_sub_id.pk:
+                    continue
+                active_sub.status = Subscription.Status.CANCELLED
+                if not active_sub.cancelled_at:
+                    active_sub.cancelled_at = now
+                active_sub.save(update_fields=['status', 'cancelled_at', 'updated_at'])
+
+            reset_at = now + timedelta(days=30)
+            if existing_by_sub_id:
+                sub = existing_by_sub_id
+                sub.plan = plan
+                sub.status = Subscription.Status.ACTIVE
+                sub.payment_provider = normalized_provider
+                sub.provider_customer_id = cust_id
+                sub.current_period_start = start_at
+                sub.current_period_end = end_at
+                sub.cancelled_at = None
+                sub.credits_reset_at = reset_at
+                sub.save()
+            else:
+                sub = Subscription.objects.create(
+                    user=db_user,
+                    plan=plan,
+                    status=Subscription.Status.ACTIVE,
+                    payment_provider=normalized_provider,
+                    provider_subscription_id=sub_id,
+                    provider_customer_id=cust_id,
+                    current_period_start=start_at,
+                    current_period_end=end_at,
+                    credits_reset_at=reset_at,
+                )
+
+            BillingService._record_succeeded_payment(
+                existing_payment=existing_payment,
+                subscription=sub,
+                user=db_user,
+                amount=amount,
+                currency=normalized_currency,
+                provider=normalized_provider,
+                provider_payment_id=payment_id,
+                raw_metadata=raw_metadata,
+                paid_at=now,
+            )
+
+            BillingService._grant_plan_credits(db_user, plan.monthly_credits_allowance)
+            user.credits_balance = db_user.credits_balance
+
+            UsageService.invalidate_premium_cache(db_user.pk)
+            return sub, True
+
+    @staticmethod
+    def apply_stripe_renewal(
+        provider_subscription_id: str | None,
+        provider_payment_id: str,
+        amount: Decimal,
+        currency: str,
+        period_end=None,
+        provider_customer_id: str | None = None,
+        raw_metadata: dict | None = None,
+    ):
+        """Extend a Stripe subscription on invoice.payment_succeeded renewal."""
+        from django.contrib.auth import get_user_model
+        from billing.models import Payment, Subscription
+
+        UserModel = get_user_model()
+        payment_id = str(provider_payment_id or '').strip()
+        if not payment_id:
+            raise ValueError('provider_payment_id is required.')
+
+        ref = BillingService._find_stripe_subscription_ref(
+            provider_subscription_id,
+            provider_customer_id,
+        )
+        if not ref:
+            logger.warning(
+                'Stripe renewal ignored: subscription not found (sub=%s, cus=%s)',
+                provider_subscription_id,
+                provider_customer_id,
+            )
+            return None, False
+
+        sub_id, user_id = ref
+        with transaction.atomic():
+            db_user = UserModel.objects.select_for_update().get(pk=user_id)
+
+            existing_payment = (
+                Payment.objects.select_for_update()
+                .select_related('subscription', 'subscription__plan')
+                .filter(provider_payment_id=payment_id)
+                .first()
+            )
+            if existing_payment and existing_payment.status == Payment.Status.SUCCEEDED:
+                return existing_payment.subscription, False
+
+            sub = (
+                Subscription.objects.select_for_update()
+                .select_related('plan')
+                .get(pk=sub_id)
+            )
+            now = timezone.now()
+            term_delta = timedelta(days=365 if sub.plan.billing_cycle == 'yearly' else 30)
+            new_end = period_end or (max(now, sub.current_period_end) + term_delta)
+
+            sub.status = Subscription.Status.ACTIVE
+            sub.current_period_start = now
+            sub.current_period_end = new_end
+            sub.cancelled_at = None
+            sub.credits_reset_at = now + timedelta(days=30)
+            sub.save()
+
+            BillingService._record_succeeded_payment(
+                existing_payment=existing_payment,
+                subscription=sub,
+                user=db_user,
+                amount=amount,
+                currency=currency or 'USD',
+                provider=Subscription.PaymentProvider.STRIPE,
+                provider_payment_id=payment_id,
+                raw_metadata=raw_metadata,
+                paid_at=now,
+            )
+
+            BillingService._grant_plan_credits(db_user, sub.plan.monthly_credits_allowance)
+
+            UsageService.invalidate_premium_cache(db_user.pk)
+            return sub, True
+
+    @staticmethod
+    def mark_past_due(
+        provider_subscription_id: str | None,
+        provider_customer_id: str | None = None,
+    ):
+        """Mark a Stripe subscription as past_due after a failed invoice payment."""
+        from billing.models import Subscription
+
+        ref = BillingService._find_stripe_subscription_ref(
+            provider_subscription_id,
+            provider_customer_id,
+        )
+        if not ref:
+            logger.warning(
+                'Stripe payment_failed ignored: subscription not found (sub=%s, cus=%s)',
+                provider_subscription_id,
+                provider_customer_id,
+            )
+            return None
+
+        sub_id, user_id = ref
+        with transaction.atomic():
+            sub = Subscription.objects.select_for_update().get(pk=sub_id)
+            if sub.status != Subscription.Status.PAST_DUE:
+                sub.status = Subscription.Status.PAST_DUE
+                sub.save(update_fields=['status', 'updated_at'])
+            UsageService.invalidate_premium_cache(user_id)
+            return sub
+
+    @staticmethod
+    def mark_cancelled(
+        provider_subscription_id: str | None,
+        provider_customer_id: str | None = None,
+        period_end=None,
+    ):
+        """Mark a Stripe subscription as cancelled upon customer.subscription.deleted."""
+        from billing.models import Subscription
+
+        ref = BillingService._find_stripe_subscription_ref(
+            provider_subscription_id,
+            provider_customer_id,
+        )
+        if not ref:
+            logger.warning(
+                'Stripe subscription.deleted ignored: subscription not found (sub=%s, cus=%s)',
+                provider_subscription_id,
+                provider_customer_id,
+            )
+            return None
+
+        sub_id, user_id = ref
+        with transaction.atomic():
+            sub = Subscription.objects.select_for_update().get(pk=sub_id)
+            now = timezone.now()
+            sub.status = Subscription.Status.CANCELLED
+            if not sub.cancelled_at:
+                sub.cancelled_at = now
+            if period_end is not None:
+                sub.current_period_end = period_end
+            sub.save(update_fields=['status', 'cancelled_at', 'current_period_end', 'updated_at'])
+            UsageService.invalidate_premium_cache(user_id)
+            return sub
+
+    @staticmethod
+    def cancel_recurring_subscription(user):
+        """
+        Schedule cancellation at period end for an active recurring Stripe subscription.
+        Raises Subscription.DoesNotExist if no active subscription exists, or
+        ValidationError for fixed-term passes.
+        """
+        from billing.models import Subscription
+
+        now = timezone.now()
+        sub = (
+            Subscription.objects.filter(
+                user=user,
+                status=Subscription.Status.ACTIVE,
+                current_period_end__gt=now,
+            )
+            .select_related('plan')
+            .order_by('-current_period_end', '-created_at')
+            .first()
+        )
+        if sub is None:
+            raise Subscription.DoesNotExist('No active subscription found.')
+
+        if not sub.is_recurring:
+            raise ValidationError(
+                'Fixed-term passes do not auto-renew; your access expires at the end of the current period.'
+            )
+
+        if sub.cancelled_at is None:
+            cancel_stripe_subscription(sub.provider_subscription_id)
+            with transaction.atomic():
+                locked_sub = Subscription.objects.select_for_update().get(pk=sub.pk)
+                if locked_sub.cancelled_at is None:
+                    locked_sub.cancelled_at = timezone.now()
+                    locked_sub.save(update_fields=['cancelled_at', 'updated_at'])
+                sub = locked_sub
+
+        return sub
 
 
 # ── Private helpers ────────────────────────────────────────
