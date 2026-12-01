@@ -18,23 +18,23 @@ import { useAuthStore } from '@/store/auth.store'
 // false = not available on free tier
 
 export type GatedFeature =
-  | 'ai_cuts'           // 3/month free
-  | 'transcription'     // 3/month free
+  | 'ai_cuts'           // 5/month free
+  | 'transcription'     // 5/month free
   | 'deep_research'     // 1/month free
   | 'multi_video_chat'  // premium only
   | 'batch_download'    // premium only
   | 'server_storage'    // premium only
-  | 'search'            // 5/day free
+  | 'search'            // 10/day free
 
 /** Mirrors billing/services.py FREE_LIMITS + SubscriptionPlan flags */
 const FREE_CAPS: Record<GatedFeature, number | false> = {
-  ai_cuts:          3,     // per month
-  transcription:    3,     // per month
+  ai_cuts:          5,     // per month
+  transcription:    5,     // per month
   deep_research:    1,     // per month
   multi_video_chat: false, // premium only
   batch_download:   false, // premium only
   server_storage:   false, // premium only
-  search:           5,     // per day
+  search:           10,    // per day
 }
 
 /** Human-readable labels for the UpgradeModal headline */

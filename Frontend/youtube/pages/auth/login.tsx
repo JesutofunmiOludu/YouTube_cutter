@@ -14,6 +14,7 @@ import Link                         from 'next/link'
 import { useRouter }                from 'next/router'
 import { useForm }                  from 'react-hook-form'
 import { apiClient }                from '@/utils/apiClient'
+import { getSafeRedirectPath }      from '../../utils/redirect'
 import { useAuthStore }             from '@/store/auth.store'
 import { useToast }                 from '@components/ui/Toast'
 import { useGoogleAuth }            from '@/hooks/useGoogleAuth'
@@ -85,13 +86,15 @@ export default function AuthPage() {
   // Static ID — only one auth card per page, no collision risk
   const toggleId    = 'cm-auth-toggle'
 
-  const from      = (router.query.from as string) ?? '/dashboard'
+  const from      = getSafeRedirectPath(router.query.from ?? router.query.next, '/dashboard')
   const intentUrl = router.query.url as string | undefined
   const intentQ   = router.query.q   as string | undefined
 
   const postVerifyRedirect = intentUrl
     ? `/workspace/new?url=${encodeURIComponent(intentUrl)}`
-    : intentQ ? `/search?q=${encodeURIComponent(intentQ)}` : '/dashboard'
+    : intentQ
+      ? `/search?q=${encodeURIComponent(intentQ)}`
+      : from !== '/dashboard' ? from : '/dashboard'
 
   const { handleGoogleLogin: googleLogin,    gisLoading: googleLoginLoading }    = useGoogleAuth({ redirectTo: from })
   const { handleGoogleLogin: googleRegister, gisLoading: googleRegisterLoading } = useGoogleAuth({ redirectTo: postVerifyRedirect })

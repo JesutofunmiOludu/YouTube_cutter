@@ -109,6 +109,7 @@ export interface SubscriptionPlan {
   can_batch_download:           boolean
   can_server_storage:           boolean
   has_priority_processing:      boolean
+  monthly_credits_allowance?:   number
 }
 
 export interface Subscription {
@@ -117,10 +118,21 @@ export interface Subscription {
   plan:                    SubscriptionPlan
   status:                  SubscriptionStatus
   payment_provider:        PaymentProvider
+  is_recurring?:           boolean
+  credits_reset_at?:       Nullable<string>
   current_period_start:    string
   current_period_end:      string
   cancelled_at:            Nullable<string>
   created_at:              string
+}
+
+export interface BillingContextResponse {
+  country_code:   string
+  provider:       PaymentProvider
+  currency:       'USD' | 'NGN'
+  is_recurring:   boolean
+  simulated_mode: boolean
+  plans:          SubscriptionPlan[]
 }
 
 
