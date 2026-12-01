@@ -1,89 +1,238 @@
-'use client'
-
-// src/app/(app)/pricing/page.tsx
-import { useState } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { useRouter } from 'next/router'
-import { Check, Crown, Zap, ArrowRight } from 'lucide-react'
-import { cn }          from '@/utils/cn'
-import { Button }      from '@/components/ui/Button'
-import { Badge }       from '@/components/ui/Badge'
+import {
+  AlertCircle,
+  ArrowRight,
+  Calendar,
+  Check,
+  Crown,
+  Globe,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Zap,
+} from 'lucide-react'
+import { cn } from '@/utils/cn'
+import { apiClient, getApiErrorMessage } from '@/utils/apiClient'
+import { Button } from '@/components/ui/Button'
+import { Badge } from '@/components/ui/Badge'
+import { ConfirmModal } from '@/components/ui/Modal'
+import { Skeleton } from '@/components/ui/SkeletonCard'
+import { Spinner } from '@/components/ui/Spinner'
+import { useToast } from '@/components/ui/Toast'
 import { useAuthStore } from '@/store/auth.store'
-import { useToast }    from '@/components/ui/Toast'
-import { AppShell }    from '@/components/layout/AppShell'
+import { AppShell } from '@/components/layout/AppShell'
+import { POST_VERIFY_REDIRECT_KEY } from '@/pages/auth/login'
+import type {
+  BillingContextResponse,
+  BillingCycle,
+  PaymentProvider,
+  Subscription,
+  SubscriptionPlan,
+  User,
+} from '@/types'
 
+// ── Constants & helpers ───────────────────────────────────
 
-// ── Plan config ───────────────────────────────────────────
-
-interface Plan {
-  id:          'free' | 'premium'
-  name:        string
-  monthlyPrice: number
-  yearlyPrice:  number
-  description: string
-  features:    { label: string; included: boolean }[]
-  cta:         string
-  highlighted: boolean
+const PROVIDER_LABELS: Record<PaymentProvider, string> = {
+  paystack:    'Paystack',
+  flutterwave: 'Flutterwave',
+  stripe:      'Stripe',
 }
 
-const PLANS: Plan[] = [
-  {
-    id: 'free', name: 'Free', monthlyPrice: 0, yearlyPrice: 0,
-    description: 'Perfect for trying ClipMide and light personal use.',
-    cta: 'Current plan',
-    highlighted: false,
-    features: [
-      { label: '5 video searches per day',        included: true  },
-      { label: '3 AI video cuts per month',        included: true  },
-      { label: '3 transcriptions per month',       included: true  },
-      { label: 'Basic chat (1 video per session)', included: true  },
-      { label: 'YouTube reference storage only',   included: true  },
-      { label: '1 deep research report per month', included: true  },
-      { label: 'Unlimited video cuts',             included: false },
-      { label: 'Multi-video chat',                 included: false },
-      { label: 'Server file storage',              included: false },
-      { label: 'Batch download',                   included: false },
-      { label: 'Priority AI processing',           included: false },
-    ],
-  },
-  {
-    id: 'premium', name: 'Premium', monthlyPrice: 12, yearlyPrice: 96,
-    description: 'For serious learners, researchers, and content creators.',
-    cta: 'Upgrade to Premium',
-    highlighted: true,
-    features: [
-      { label: 'Unlimited video searches',         included: true },
-      { label: 'Unlimited AI video cuts',          included: true },
-      { label: 'Unlimited transcriptions',         included: true },
-      { label: 'Multi-video chat (up to 10)',      included: true },
-      { label: 'Server file storage (20 GB)',      included: true },
-      { label: 'Deep research reports',            included: true },
-      { label: 'Batch download all cuts',          included: true },
-      { label: 'Priority AI processing',           included: true },
-      { label: 'Export to PDF, DOCX, Markdown',   included: true },
-      { label: 'API access (coming soon)',         included: true },
-      { label: 'Early access to new features',     included: true },
-    ],
-  },
+const DEFAULT_PRICES: Record<'USD' | 'NGN', { monthly: number; yearly: number }> = {
+  USD: { monthly: 12, yearly: 96 },
+  NGN: { monthly: 12000, yearly: 96000 },
+}
+
+const CALLBACK_PARAM_KEYS = [
+  'provider',
+  'reference',
+  'trxref',
+  'session_id',
+  'transaction_id',
+  'tx_ref',
+  'sim_token',
+] as const
+
+interface FeatureItem {
+  label:    string
+  included: boolean
+}
+
+const FREE_FEATURES: FeatureItem[] = [
+  { label: '10 video searches per day',        included: true  },
+  { label: '5 AI video cuts per month',        included: true  },
+  { label: '5 transcriptions per month',       included: true  },
+  { label: '10 starter AI credits',            included: true  },
+  { label: '1 deep research report per month', included: true  },
+  { label: 'Basic chat (1 video per session)', included: true  },
+  { label: 'YouTube reference storage only',   included: true  },
+  { label: 'Unlimited video cuts',             included: false },
+  { label: 'Multi-video chat',                 included: false },
+  { label: 'Server file storage',              included: false },
+  { label: 'Batch download',                   included: false },
+  { label: 'Priority AI processing',           included: false },
 ]
 
-type BillingCycle = 'monthly' | 'yearly'
-type PaymentTab   = 'card' | 'flutterwave' | 'paystack'
+function buildPremiumFeatures(monthlyCredits: number): FeatureItem[] {
+  return [
+    { label: 'Unlimited video searches',                         included: true },
+    { label: 'Unlimited AI video cuts',                          included: true },
+    { label: 'Unlimited transcriptions',                         included: true },
+    { label: `${monthlyCredits} Extended AI Studio credits / month`, included: true },
+    { label: 'Multi-video chat (up to 10)',                      included: true },
+    { label: 'Server file storage (20 GB)',                      included: true },
+    { label: 'Deep research reports',                            included: true },
+    { label: 'Batch download all cuts',                          included: true },
+    { label: 'Priority AI processing',                           included: true },
+    { label: 'Export to PDF, DOCX, Markdown',                    included: true },
+    { label: 'Early access to new features',                     included: true },
+  ]
+}
+
+function getQueryString(value: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(value) ? value[0] : value
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return trimmed || undefined
+}
+
+function formatPrice(amount: number, currency: 'USD' | 'NGN'): string {
+  if (currency === 'NGN') {
+    return `₦${Math.round(amount).toLocaleString('en-US')}`
+  }
+  const formatted = Number.isInteger(amount)
+    ? amount.toLocaleString('en-US')
+    : amount.toFixed(2)
+  return `$${formatted}`
+}
+
+function getCountryDisplayName(code: string): string {
+  const normalized = code.trim().toUpperCase()
+  if (!normalized) return 'Global'
+  try {
+    const regionNames = new Intl.DisplayNames(['en'], { type: 'region' })
+    const resolved = regionNames.of(normalized)
+    if (resolved && resolved !== normalized) {
+      return `${resolved} (${normalized})`
+    }
+  } catch {
+    // Fallback to raw ISO code if Intl.DisplayNames is unavailable
+  }
+  return normalized
+}
+
+function formatDisplayDate(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) return '—'
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day:   'numeric',
+    year:  'numeric',
+  }).format(parsed)
+}
+
+function parsePositiveAmount(raw: unknown): number | null {
+  const num = Number(raw)
+  return Number.isFinite(num) && num > 0 ? num : null
+}
+
+function resolvePricingFromContext(context: BillingContextResponse | null) {
+  const currency: 'USD' | 'NGN' = context?.currency === 'NGN' ? 'NGN' : 'USD'
+  const provider: PaymentProvider = context?.provider ?? (currency === 'NGN' ? 'paystack' : 'stripe')
+  const isRecurring = context ? context.is_recurring : provider === 'stripe'
+  const countryCode = context?.country_code ?? 'US'
+  const simulatedMode = Boolean(context?.simulated_mode)
+  const fallbacks = DEFAULT_PRICES[currency]
+
+  const plans = context?.plans ?? []
+  const findPremiumPlan = (cycle: BillingCycle): SubscriptionPlan | undefined =>
+    plans.find((p) => p.name.toLowerCase() === 'premium' && p.billing_cycle === cycle)
+
+  const monthlyPlan = findPremiumPlan('monthly')
+  const yearlyPlan = findPremiumPlan('yearly')
+
+  const monthlyAmount =
+    parsePositiveAmount(currency === 'NGN' ? monthlyPlan?.price_ngn : monthlyPlan?.price_usd) ??
+    fallbacks.monthly
+  const yearlyAmount =
+    parsePositiveAmount(currency === 'NGN' ? yearlyPlan?.price_ngn : yearlyPlan?.price_usd) ??
+    fallbacks.yearly
+
+  const monthlyCredits =
+    monthlyPlan?.monthly_credits_allowance ??
+    yearlyPlan?.monthly_credits_allowance ??
+    100
+
+  const annualFullPrice = monthlyAmount * 12
+  const savingsPct =
+    annualFullPrice > yearlyAmount
+      ? Math.round(((annualFullPrice - yearlyAmount) / annualFullPrice) * 100)
+      : 33
+
+  return {
+    currency,
+    provider,
+    providerName: PROVIDER_LABELS[provider],
+    isRecurring,
+    countryCode,
+    simulatedMode,
+    monthlyAmount,
+    yearlyAmount,
+    monthlyCredits,
+    savingsPct,
+  }
+}
+
+function extractSubscription(data: unknown): Subscription | null {
+  if (!data || typeof data !== 'object') return null
+  const candidate = 'subscription' in data
+    ? (data as { subscription: unknown }).subscription
+    : data
+  if (!candidate || typeof candidate !== 'object') return null
+  const sub = candidate as Partial<Subscription>
+  if (!sub.id || !sub.plan || typeof sub.plan !== 'object') return null
+  return sub as Subscription
+}
+
+function buildVerifyPayload(
+  query: Record<string, string | string[] | undefined>,
+): Record<string, string> {
+  const payload: Record<string, string> = {}
+  for (const key of CALLBACK_PARAM_KEYS) {
+    const val = getQueryString(query[key])
+    if (val) payload[key] = val
+  }
+  return payload
+}
 
 // ── Feature row ───────────────────────────────────────────
 
-function FeatureRow({ label, included }: { label: string; included: boolean }) {
+function FeatureRow({ label, included }: FeatureItem) {
   return (
     <li className="flex items-start gap-2.5">
-      <span className={cn(
-        'w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5',
-        included ? 'bg-success-50 text-success-800' : 'bg-[var(--color-bg-tertiary)] text-[var(--color-text-tertiary)]',
-      )}>
+      <span
+        className={cn(
+          'w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5',
+          included
+            ? 'bg-success-50 text-success-800'
+            : 'bg-[var(--color-bg-tertiary)] text-[var(--color-text-tertiary)]',
+        )}
+      >
         {included
           ? <Check className="w-2.5 h-2.5" aria-hidden="true" />
-          : <span className="w-1.5 h-px bg-current" aria-hidden="true" />
-        }
+          : <span className="w-1.5 h-px bg-current" aria-hidden="true" />}
       </span>
-      <span className={cn('text-body-sm', included ? 'text-[var(--color-text-primary)]' : 'text-[var(--color-text-tertiary)] line-through decoration-[var(--color-text-tertiary)]')}>
+      <span
+        className={cn(
+          'text-body-sm',
+          included
+            ? 'text-[var(--color-text-primary)]'
+            : 'text-[var(--color-text-tertiary)] line-through decoration-[var(--color-text-tertiary)]',
+        )}
+      >
         {label}
       </span>
     </li>
@@ -92,26 +241,51 @@ function FeatureRow({ label, included }: { label: string; included: boolean }) {
 
 // ── Plan card ─────────────────────────────────────────────
 
-function PlanCard({ plan, billing, onUpgrade, isCurrentPlan }: {
-  plan:          Plan
+interface PlanCardProps {
+  id:            'free' | 'premium'
+  name:          string
+  description:   string
+  cta:           string
+  highlighted:   boolean
+  monthlyPrice:  number
+  yearlyPrice:   number
+  currency:      'USD' | 'NGN'
+  savingsPct:    number
+  features:      FeatureItem[]
   billing:       BillingCycle
-  onUpgrade:     () => void
   isCurrentPlan: boolean
-}) {
-  const price = billing === 'yearly' ? plan.yearlyPrice / 12 : plan.monthlyPrice
-  const savings = plan.monthlyPrice > 0
-    ? Math.round(((plan.monthlyPrice * 12 - plan.yearlyPrice) / (plan.monthlyPrice * 12)) * 100)
-    : 0
+  isUpgrading?:  boolean
+  onUpgrade?:    () => void
+}
+
+function PlanCard({
+  id,
+  name,
+  description,
+  cta,
+  highlighted,
+  monthlyPrice,
+  yearlyPrice,
+  currency,
+  savingsPct,
+  features,
+  billing,
+  isCurrentPlan,
+  isUpgrading = false,
+  onUpgrade,
+}: PlanCardProps) {
+  const displayMonthlyPrice = billing === 'yearly' ? yearlyPrice / 12 : monthlyPrice
 
   return (
-    <div className={cn(
-      'relative flex flex-col rounded-2xl p-6 border',
-      plan.highlighted
-        ? 'border-2 border-primary-200 bg-[var(--color-bg-primary)]'
-        : 'border-[var(--color-border-tertiary)] bg-[var(--color-bg-secondary)]',
-    )}>
-      {/* Most popular badge */}
-      {plan.highlighted && (
+    <div
+      className={cn(
+        'relative flex flex-col rounded-2xl p-6 border',
+        highlighted
+          ? 'border-2 border-primary-200 bg-[var(--color-bg-primary)]'
+          : 'border-[var(--color-border-tertiary)] bg-[var(--color-bg-secondary)]',
+      )}
+    >
+      {highlighted && (
         <div className="absolute -top-3.5 left-1/2 -translate-x-1/2">
           <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-primary-600 text-white text-caption font-medium">
             <Crown className="w-3 h-3" aria-hidden="true" />
@@ -120,49 +294,43 @@ function PlanCard({ plan, billing, onUpgrade, isCurrentPlan }: {
         </div>
       )}
 
-      {/* Plan name */}
       <div className="mb-4">
-        <h3 className="text-heading-lg text-[var(--color-text-primary)] mb-1">{plan.name}</h3>
-        <p className="text-body-sm text-[var(--color-text-secondary)]">{plan.description}</p>
+        <h2 className="text-heading-lg text-[var(--color-text-primary)] mb-1">{name}</h2>
+        <p className="text-body-sm text-[var(--color-text-secondary)]">{description}</p>
       </div>
 
-      {/* Price */}
       <div className="mb-5">
         <div className="flex items-end gap-1">
-          <span className="text-display-lg text-[var(--color-text-primary)] font-medium">
-            ${Math.round(price)}
+          <span className="text-display-lg text-[var(--color-text-primary)] font-medium tabular-nums">
+            {formatPrice(displayMonthlyPrice, currency)}
           </span>
           <span className="text-body-sm text-[var(--color-text-tertiary)] mb-2">/month</span>
         </div>
-        {billing === 'yearly' && plan.yearlyPrice > 0 && (
-          <p className="text-caption text-success-800">
-            Billed ${plan.yearlyPrice}/year · Save {savings}%
+        {billing === 'yearly' && yearlyPrice > 0 && (
+          <p className="text-caption text-success-800 tabular-nums">
+            Billed {formatPrice(yearlyPrice, currency)}/year · Save {savingsPct}%
           </p>
         )}
-        {plan.monthlyPrice === 0 && (
+        {monthlyPrice === 0 && (
           <p className="text-caption text-[var(--color-text-tertiary)]">Free forever</p>
         )}
       </div>
 
-      {/* CTA */}
       <Button
-        variant={plan.highlighted ? 'primary' : 'secondary'}
+        variant={highlighted ? 'primary' : 'secondary'}
         size="md"
         fullWidth
-        disabled={isCurrentPlan && plan.id === 'free'}
-        onClick={plan.id === 'premium' ? onUpgrade : undefined}
-        rightIcon={plan.highlighted ? <ArrowRight className="w-4 h-4" /> : undefined}
-        className={cn(
-          'mb-6',
-          plan.highlighted && 'shadow-sm',
-        )}
+        loading={id === 'premium' && isUpgrading}
+        disabled={isCurrentPlan && id === 'free'}
+        onClick={id === 'premium' ? onUpgrade : undefined}
+        rightIcon={highlighted ? <ArrowRight className="w-4 h-4" /> : undefined}
+        className="mb-6"
       >
-        {isCurrentPlan && plan.id === 'free' ? 'Current plan' : plan.cta}
+        {isCurrentPlan && id === 'free' ? 'Current plan' : cta}
       </Button>
 
-      {/* Features */}
       <ul className="flex flex-col gap-2.5">
-        {plan.features.map((f) => (
+        {features.map((f) => (
           <FeatureRow key={f.label} {...f} />
         ))}
       </ul>
@@ -170,45 +338,439 @@ function PlanCard({ plan, billing, onUpgrade, isCurrentPlan }: {
   )
 }
 
-// ── Payment tabs ──────────────────────────────────────────
+// ── Option B Matched-Region Checkout Card ─────────────────
 
-function PaymentMethodTabs({ active, onChange }: {
-  active: PaymentTab; onChange: (t: PaymentTab) => void
-}) {
-  const tabs: { id: PaymentTab; label: string; sub: string }[] = [
-    { id: 'card',        label: 'Credit / Debit Card', sub: 'Visa, Mastercard, Amex'       },
-    { id: 'flutterwave', label: 'Flutterwave',          sub: 'Africa-first payments'        },
-    { id: 'paystack',    label: 'Paystack',              sub: 'Nigeria, Ghana, South Africa' },
-  ]
+interface MatchedCheckoutCardProps {
+  billing:       BillingCycle
+  currency:      'USD' | 'NGN'
+  providerName:  string
+  countryCode:   string
+  isRecurring:   boolean
+  simulatedMode: boolean
+  monthlyAmount: number
+  yearlyAmount:  number
+  savingsPct:    number
+  isUpgrading:   boolean
+  hasContext:    boolean
+  onCheckout:    () => void
+}
+
+function MatchedCheckoutCard({
+  billing,
+  currency,
+  providerName,
+  countryCode,
+  isRecurring,
+  simulatedMode,
+  monthlyAmount,
+  yearlyAmount,
+  savingsPct,
+  isUpgrading,
+  hasContext,
+  onCheckout,
+}: MatchedCheckoutCardProps) {
+  const activeAmount = billing === 'yearly' ? yearlyAmount : monthlyAmount
+  const billingTermText = isRecurring
+    ? 'Auto-renews · Cancel anytime'
+    : `${billing === 'yearly' ? '365-day' : '30-day'} pass · Supports Cards, Bank Transfer & Mobile Money · No auto-renewal`
+  const buttonLabel = isUpgrading
+    ? 'Redirecting to checkout…'
+    : hasContext
+      ? `Upgrade with ${providerName}`
+      : 'Proceed to checkout'
 
   return (
-    <div className="flex flex-col gap-2">
-      <p className="text-label text-[var(--color-text-tertiary)] uppercase tracking-wider">Payment method</p>
-      <div className="flex flex-col gap-2">
-        {tabs.map((t) => (
-          <button
-            key={t.id}
-            onClick={() => onChange(t.id)}
-            className={cn(
-              'flex items-center gap-3 px-4 py-3 rounded-lg border text-left transition-colors',
-              active === t.id
-                ? 'border-primary-200 bg-primary-50'
-                : 'border-[var(--color-border-secondary)] bg-[var(--color-bg-primary)] hover:border-[var(--color-border-primary)]',
-            )}
-          >
-            <div className={cn(
-              'w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0',
-              active === t.id ? 'border-primary-600' : 'border-[var(--color-border-secondary)]',
-            )}>
-              {active === t.id && <div className="w-2 h-2 rounded-full bg-primary-600" />}
-            </div>
-            <div>
-              <p className="text-body-sm font-medium text-[var(--color-text-primary)]">{t.label}</p>
-              <p className="text-caption text-[var(--color-text-tertiary)]">{t.sub}</p>
-            </div>
-          </button>
-        ))}
+    <section
+      aria-label="Checkout summary"
+      className="max-w-lg mx-auto w-full bg-[var(--color-bg-primary)] border border-[var(--color-border-tertiary)] rounded-xl p-6 flex flex-col gap-5"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="text-heading-md text-[var(--color-text-primary)] mb-1">
+            Complete your upgrade
+          </h2>
+          <p className="text-body-sm text-[var(--color-text-secondary)] tabular-nums">
+            {billing === 'yearly'
+              ? `Billed ${formatPrice(activeAmount, currency)}/year · Save ${savingsPct}%`
+              : `Billed ${formatPrice(activeAmount, currency)}/month`}
+          </p>
+        </div>
+        {simulatedMode && (
+          <Badge variant="warning" size="sm" dot>
+            Dev simulation
+          </Badge>
+        )}
       </div>
+
+      <dl className="divide-y divide-[var(--color-border-tertiary)] border-y border-[var(--color-border-tertiary)] text-body-sm">
+        <div className="flex items-center justify-between gap-4 py-2.5">
+          <dt className="text-[var(--color-text-secondary)] flex items-center gap-1.5">
+            <Globe className="w-3.5 h-3.5 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+            Detected region
+          </dt>
+          <dd className="font-medium text-[var(--color-text-primary)] text-right">
+            {getCountryDisplayName(countryCode)}
+          </dd>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 py-2.5">
+          <dt className="text-[var(--color-text-secondary)] flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+            Matched provider
+          </dt>
+          <dd className="flex items-center gap-2">
+            <Badge variant="primary" size="sm">{providerName}</Badge>
+            <span className="text-caption text-[var(--color-text-tertiary)] tabular-nums">
+              {currency}
+            </span>
+          </dd>
+        </div>
+
+        <div className="flex items-start justify-between gap-4 py-2.5">
+          <dt className="text-[var(--color-text-secondary)] flex items-center gap-1.5 shrink-0">
+            <Calendar className="w-3.5 h-3.5 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+            Billing model
+          </dt>
+          <dd className="text-[var(--color-text-primary)] text-right">
+            {billingTermText}
+          </dd>
+        </div>
+      </dl>
+
+      <Button
+        variant="primary"
+        size="lg"
+        fullWidth
+        loading={isUpgrading}
+        leftIcon={<Zap className="w-4 h-4" />}
+        onClick={onCheckout}
+      >
+        {buttonLabel}
+      </Button>
+
+      <p className="text-caption text-[var(--color-text-tertiary)] text-center">
+        Secured by {providerName} · 256-bit encryption
+      </p>
+    </section>
+  )
+}
+
+// ── Loading skeleton ──────────────────────────────────────
+
+function PricingLoadingState() {
+  return (
+    <div className="max-w-content mx-auto flex flex-col gap-8" aria-busy="true" aria-label="Loading pricing">
+      <div className="flex flex-col items-center gap-3">
+        <Skeleton height="34px" width="320px" />
+        <Skeleton height="20px" width="400px" />
+      </div>
+      <div className="flex justify-center">
+        <Skeleton height="28px" width="220px" />
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-3xl mx-auto w-full">
+        <div className="rounded-2xl p-6 border border-[var(--color-border-tertiary)] bg-[var(--color-bg-secondary)] flex flex-col gap-4">
+          <Skeleton height="22px" width="90px" />
+          <Skeleton height="16px" width="80%" />
+          <Skeleton height="42px" width="140px" />
+          <Skeleton height="38px" />
+          <Skeleton height="14px" width="70%" />
+          <Skeleton height="14px" width="65%" />
+          <Skeleton height="14px" width="75%" />
+        </div>
+        <div className="rounded-2xl p-6 border border-[var(--color-border-tertiary)] bg-[var(--color-bg-primary)] flex flex-col gap-4">
+          <Skeleton height="22px" width="110px" />
+          <Skeleton height="16px" width="85%" />
+          <Skeleton height="42px" width="150px" />
+          <Skeleton height="38px" />
+          <Skeleton height="14px" width="75%" />
+          <Skeleton height="14px" width="70%" />
+          <Skeleton height="14px" width="80%" />
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ── Live Premium management view ──────────────────────────
+
+interface PremiumSubscriptionViewProps {
+  user:              User | null
+  subscription:      Subscription | null
+  subLoading:        boolean
+  subError:          string | null
+  pricing:           ReturnType<typeof resolvePricingFromContext>
+  isUpgrading:       boolean
+  isCancellingSub:   boolean
+  showCancelModal:   boolean
+  onRetrySub:        () => void
+  onExtendPass:      (cycle: BillingCycle) => void
+  onOpenCancelModal: () => void
+  onCloseCancelModal:() => void
+  onConfirmCancel:   () => void
+}
+
+function PremiumSubscriptionView({
+  user,
+  subscription,
+  subLoading,
+  subError,
+  pricing,
+  isUpgrading,
+  isCancellingSub,
+  showCancelModal,
+  onRetrySub,
+  onExtendPass,
+  onOpenCancelModal,
+  onCloseCancelModal,
+  onConfirmCancel,
+}: PremiumSubscriptionViewProps) {
+  const [extendCycle, setExtendCycle] = useState<BillingCycle>(
+    subscription?.plan.billing_cycle ?? 'monthly',
+  )
+
+  useEffect(() => {
+    if (subscription?.plan.billing_cycle) {
+      setExtendCycle(subscription.plan.billing_cycle)
+    }
+  }, [subscription?.plan.billing_cycle])
+
+  const subCurrency: 'USD' | 'NGN' =
+    subscription?.payment_provider === 'paystack' ? 'NGN' : 'USD'
+  const subAmount = subscription
+    ? parsePositiveAmount(
+        subCurrency === 'NGN' ? subscription.plan.price_ngn : subscription.plan.price_usd,
+      ) ??
+      (subscription.plan.billing_cycle === 'yearly'
+        ? DEFAULT_PRICES[subCurrency].yearly
+        : DEFAULT_PRICES[subCurrency].monthly)
+    : pricing.yearlyAmount
+
+  const isRecurring = Boolean(subscription?.is_recurring)
+  const isCancelling = Boolean(subscription?.cancelled_at) || subscription?.status === 'cancelled'
+  const dateLabel = isRecurring
+    ? isCancelling
+      ? 'Cancels on'
+      : 'Next renewal'
+    : 'Access expires on'
+  const statusBadge = isCancelling
+    ? <Badge variant="warning" dot>Cancelling</Badge>
+    : subscription?.status === 'past_due'
+      ? <Badge variant="danger" dot>Past due</Badge>
+      : <Badge variant="success" dot>Active</Badge>
+
+  const extendAmount =
+    extendCycle === 'yearly' ? pricing.yearlyAmount : pricing.monthlyAmount
+
+  return (
+    <div className="max-w-lg mx-auto py-12 flex flex-col items-center gap-6">
+      <div className="w-16 h-16 rounded-full bg-premium-50 border border-premium-200 flex items-center justify-center">
+        <Crown className="w-8 h-8 text-premium-600" aria-hidden="true" />
+      </div>
+
+      <div className="text-center">
+        <h1 className="text-heading-xl text-[var(--color-text-primary)] mb-2">
+          You're on Premium
+        </h1>
+        <p className="text-body-md text-[var(--color-text-secondary)]">
+          You have full access to all ClipMide features. Manage your subscription below.
+        </p>
+      </div>
+
+      {subLoading && !subscription ? (
+        <div
+          className="w-full bg-[var(--color-bg-primary)] border border-[var(--color-border-tertiary)] rounded-xl p-5 flex flex-col gap-3"
+          aria-busy="true"
+          aria-label="Loading subscription details"
+        >
+          <Skeleton height="18px" />
+          <Skeleton height="18px" />
+          <Skeleton height="18px" />
+          <Skeleton height="18px" />
+        </div>
+      ) : subError && !subscription ? (
+        <div
+          role="alert"
+          className="w-full rounded-xl p-4 border border-danger-200 bg-danger-50 text-danger-800 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-danger-600" aria-hidden="true" />
+            <p className="text-body-sm">{subError}</p>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+            onClick={onRetrySub}
+          >
+            Retry
+          </Button>
+        </div>
+      ) : !subscription ? (
+        <div className="w-full bg-[var(--color-bg-secondary)] border border-[var(--color-border-tertiary)] rounded-xl divide-y divide-[var(--color-border-tertiary)] px-5">
+          <div className="flex items-center justify-between py-3">
+            <span className="text-body-sm text-[var(--color-text-secondary)]">Plan</span>
+            <Badge variant="premium">Premium</Badge>
+          </div>
+          <div className="flex items-center justify-between py-3">
+            <span className="text-body-sm text-[var(--color-text-secondary)]">Status</span>
+            <Badge variant="success" dot>Active</Badge>
+          </div>
+          <div className="flex items-center justify-between py-3">
+            <span className="text-body-sm text-[var(--color-text-secondary)]">Access</span>
+            <span className="text-body-sm font-medium text-[var(--color-text-primary)]">
+              Full workspace entitlement
+            </span>
+          </div>
+          <div className="flex items-center justify-between py-3">
+            <span className="text-body-sm text-[var(--color-text-secondary)]">AI credits</span>
+            <span className="text-body-sm font-medium text-[var(--color-text-primary)] tabular-nums">
+              {user?.credits_balance ?? 100} available
+            </span>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="w-full bg-[var(--color-bg-primary)] border border-[var(--color-border-tertiary)] rounded-xl divide-y divide-[var(--color-border-tertiary)] px-5">
+            <div className="flex items-center justify-between py-3">
+              <span className="text-body-sm text-[var(--color-text-secondary)]">Plan</span>
+              <div className="flex items-center gap-2">
+                <Badge variant="premium">Premium</Badge>
+                <span className="text-caption text-[var(--color-text-tertiary)] capitalize">
+                  {subscription.plan.billing_cycle}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between py-3">
+              <span className="text-body-sm text-[var(--color-text-secondary)]">Provider</span>
+              <Badge variant="primary">
+                {PROVIDER_LABELS[subscription.payment_provider] ?? subscription.payment_provider}
+              </Badge>
+            </div>
+
+            <div className="flex items-center justify-between py-3">
+              <span className="text-body-sm text-[var(--color-text-secondary)]">Status</span>
+              {statusBadge}
+            </div>
+
+            <div className="flex items-center justify-between py-3">
+              <span className="text-body-sm text-[var(--color-text-secondary)]">Billing</span>
+              <span className="text-body-sm font-medium text-[var(--color-text-primary)] tabular-nums">
+                {formatPrice(subAmount, subCurrency)} /{' '}
+                {subscription.plan.billing_cycle === 'yearly' ? 'year' : 'month'}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between py-3">
+              <span className="text-body-sm text-[var(--color-text-secondary)]">{dateLabel}</span>
+              <span className="text-body-sm font-medium text-[var(--color-text-primary)] tabular-nums">
+                {formatDisplayDate(subscription.current_period_end)}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between py-3">
+              <span className="text-body-sm text-[var(--color-text-secondary)]">AI credits</span>
+              <span className="text-body-sm font-medium text-[var(--color-text-primary)] tabular-nums">
+                {user?.credits_balance ?? subscription.plan.monthly_credits_allowance ?? 100} available
+              </span>
+            </div>
+          </div>
+
+          {isRecurring && !subscription.cancelled_at && (
+            <Button variant="danger" size="md" onClick={onOpenCancelModal}>
+              Cancel subscription
+            </Button>
+          )}
+
+          {isRecurring && subscription.cancelled_at && (
+            <div className="w-full rounded-xl border border-warning-200 bg-warning-50 text-warning-800 px-4 py-3 text-body-sm text-center">
+              Auto-renewal is turned off. Your Premium access remains active until{' '}
+              <span className="font-medium tabular-nums">
+                {formatDisplayDate(subscription.current_period_end)}
+              </span>
+              .
+            </div>
+          )}
+
+          {!isRecurring && (
+            <section
+              aria-label="Renew or extend pass"
+              className="w-full bg-[var(--color-bg-secondary)] border border-[var(--color-border-tertiary)] rounded-xl p-5 flex flex-col gap-4"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-heading-sm text-[var(--color-text-primary)]">
+                    Renew / Extend pass
+                  </h2>
+                  <p className="text-caption text-[var(--color-text-secondary)] mt-0.5">
+                    Fixed-term {PROVIDER_LABELS[subscription.payment_provider]} pass does not
+                    auto-renew. Extending adds time onto your current expiry date.
+                  </p>
+                </div>
+                {pricing.simulatedMode && (
+                  <Badge variant="warning" size="sm" dot>
+                    Dev simulation
+                  </Badge>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2" role="group" aria-label="Extension duration">
+                {(['monthly', 'yearly'] as const).map((cycle) => {
+                  const selected = extendCycle === cycle
+                  const amount = cycle === 'yearly' ? pricing.yearlyAmount : pricing.monthlyAmount
+                  return (
+                    <button
+                      key={cycle}
+                      type="button"
+                      onClick={() => setExtendCycle(cycle)}
+                      aria-pressed={selected}
+                      className={cn(
+                        'flex flex-col items-start rounded-lg px-3.5 py-2.5 border text-left transition-colors',
+                        selected
+                          ? 'border-primary-600 bg-primary-50 text-primary-900'
+                          : 'border-[var(--color-border-secondary)] bg-[var(--color-bg-primary)] text-[var(--color-text-primary)] hover:border-[var(--color-border-primary)]',
+                      )}
+                    >
+                      <span className="text-body-sm font-medium">
+                        {cycle === 'yearly' ? '365-day pass (Yearly)' : '30-day pass (Monthly)'}
+                      </span>
+                      <span className="text-caption text-[var(--color-text-secondary)] tabular-nums">
+                        {formatPrice(amount, pricing.currency)}
+                        {cycle === 'yearly' ? ` · Save ${pricing.savingsPct}%` : ''}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+
+              <Button
+                variant="primary"
+                size="md"
+                fullWidth
+                loading={isUpgrading}
+                leftIcon={<Sparkles className="w-4 h-4" />}
+                onClick={() => onExtendPass(extendCycle)}
+              >
+                {isUpgrading
+                  ? 'Redirecting to checkout…'
+                  : `Renew / Extend pass (${formatPrice(extendAmount, pricing.currency)})`}
+              </Button>
+            </section>
+          )}
+        </>
+      )}
+
+      <ConfirmModal
+        open={showCancelModal}
+        onClose={onCloseCancelModal}
+        onConfirm={onConfirmCancel}
+        title="Cancel Premium subscription?"
+        description={`Auto-renewal will be stopped immediately, and your Premium access will continue until ${formatDisplayDate(subscription?.current_period_end)}.`}
+        confirmLabel="Yes, cancel subscription"
+        cancelLabel="Keep Premium"
+        variant="danger"
+        loading={isCancellingSub}
+      />
     </div>
   )
 }
@@ -216,70 +778,300 @@ function PaymentMethodTabs({ active, onChange }: {
 // ── Page ─────────────────────────────────────────────────
 
 export default function PricingPage() {
-  const router     = useRouter()
-  const { user }   = useAuthStore()
-  const { toast }  = useToast()
+  const router = useRouter()
+  const { user, isLoading: authLoading, updateUser, setCredits } = useAuthStore()
+  const { toast } = useToast()
 
-  const [billing,     setBilling]     = useState<BillingCycle>('yearly')
-  const [paymentTab,  setPaymentTab]  = useState<PaymentTab>('card')
+  const [billing, setBilling] = useState<BillingCycle>('yearly')
+  const [billingContext, setBillingContext] = useState<BillingContextResponse | null>(null)
+  const [contextLoading, setContextLoading] = useState(true)
+  const [contextError, setContextError] = useState<string | null>(null)
+
+  const [subscription, setSubscription] = useState<Subscription | null>(null)
+  const [subLoading, setSubLoading] = useState(false)
+  const [subError, setSubError] = useState<string | null>(null)
+
   const [isUpgrading, setIsUpgrading] = useState(false)
-  const [showPayment, setShowPayment] = useState(false)
+  const [isVerifyingPayment, setIsVerifyingPayment] = useState(false)
+  const [showCancelModal, setShowCancelModal] = useState(false)
+  const [isCancellingSub, setIsCancellingSub] = useState(false)
+
+  const handledCallbackKeyRef = useRef<string | null>(null)
+  const unauthCallbackWarnedRef = useRef<string | null>(null)
 
   const isPremium = user?.subscription_tier === 'premium'
+  const countryOverride = router.isReady ? getQueryString(router.query.country) : undefined
+  const pricing = resolvePricingFromContext(billingContext)
 
-  const handleUpgrade = async () => {
+  const fetchBillingContext = useCallback(async () => {
+    if (!router.isReady) return
+    setContextLoading(true)
+    setContextError(null)
+    try {
+      const res = await apiClient.get<BillingContextResponse>('/billing/context/', {
+        params: countryOverride ? { country: countryOverride } : undefined,
+      })
+      setBillingContext(res.data)
+    } catch (err: unknown) {
+      setContextError(getApiErrorMessage(err, 'Could not load regional pricing.'))
+    } finally {
+      setContextLoading(false)
+    }
+  }, [router.isReady, countryOverride])
+
+  const fetchSubscription = useCallback(async () => {
+    if (!user || user.subscription_tier !== 'premium') {
+      setSubscription(null)
+      return
+    }
+    setSubLoading(true)
+    setSubError(null)
+    try {
+      const res = await apiClient.get('/billing/subscription/')
+      setSubscription(extractSubscription(res.data))
+    } catch (err: unknown) {
+      setSubError(getApiErrorMessage(err, 'Could not load subscription details.'))
+    } finally {
+      setSubLoading(false)
+    }
+  }, [user])
+
+  useEffect(() => {
+    void fetchBillingContext()
+  }, [fetchBillingContext])
+
+  useEffect(() => {
+    if (user && isPremium) {
+      void fetchSubscription()
+    } else {
+      setSubscription(null)
+      setSubError(null)
+    }
+  }, [user, isPremium, fetchSubscription])
+
+  useEffect(() => {
+    if (!router.isReady) return
+
+    const statusParam = getQueryString(router.query.status)
+    const verifyParam = getQueryString(router.query.billing_verify)
+    if (statusParam !== 'cancelled' && verifyParam !== '1') {
+      return
+    }
+
+    const callbackKey = [
+      statusParam ?? '',
+      verifyParam ?? '',
+      getQueryString(router.query.provider) ?? '',
+      getQueryString(router.query.reference) ?? '',
+      getQueryString(router.query.trxref) ?? '',
+      getQueryString(router.query.session_id) ?? '',
+      getQueryString(router.query.transaction_id) ?? '',
+      getQueryString(router.query.tx_ref) ?? '',
+      getQueryString(router.query.sim_token) ?? '',
+    ].join('|')
+
+    if (handledCallbackKeyRef.current === callbackKey) return
+
+    if (statusParam === 'cancelled') {
+      handledCallbackKeyRef.current = callbackKey
+      toast.info('Checkout was cancelled. No charge was made.')
+      void router.replace('/pricing', undefined, { shallow: true })
+      return
+    }
+
+    if (!user) {
+      if (!authLoading && unauthCallbackWarnedRef.current !== callbackKey) {
+        unauthCallbackWarnedRef.current = callbackKey
+        toast.info('Please sign in to verify your payment.')
+      }
+      return
+    }
+
+    handledCallbackKeyRef.current = callbackKey
+    const payload = buildVerifyPayload(router.query)
+
+    const verifyCheckoutCallback = async () => {
+      setIsVerifyingPayment(true)
+      try {
+        const verifyRes = await apiClient.post<{
+          subscription:    Subscription
+          credits_balance: number
+          activated:       boolean
+        }>('/billing/verify/', payload)
+
+        const verifiedSub = extractSubscription(verifyRes.data)
+        try {
+          const [meRes, subRes] = await Promise.all([
+            apiClient.get<User>('/auth/me/'),
+            apiClient.get('/billing/subscription/'),
+          ])
+          updateUser(meRes.data)
+          setCredits(meRes.data.credits_balance ?? verifyRes.data.credits_balance ?? 100)
+          setSubscription(extractSubscription(subRes.data) ?? verifiedSub)
+        } catch {
+          updateUser({
+            subscription_tier: 'premium',
+            ...(typeof verifyRes.data?.credits_balance === 'number'
+              ? { credits_balance: verifyRes.data.credits_balance }
+              : {}),
+          })
+          if (typeof verifyRes.data?.credits_balance === 'number') {
+            setCredits(verifyRes.data.credits_balance)
+          }
+          if (verifiedSub) {
+            setSubscription(verifiedSub)
+          }
+        }
+
+        toast.success('Welcome to ClipMide Premium! Your account has been upgraded.')
+      } catch (err: unknown) {
+        toast.error(
+          getApiErrorMessage(err, 'Payment verification failed. Please contact support if you were charged.'),
+        )
+      } finally {
+        setIsVerifyingPayment(false)
+        void router.replace('/pricing', undefined, { shallow: true })
+      }
+    }
+
+    void verifyCheckoutCallback()
+  }, [router, router.isReady, router.query, user, authLoading, toast, updateUser, setCredits])
+
+  const handleCheckout = async (cycle: BillingCycle) => {
+    if (!user) {
+      void router.push('/auth/login?from=/pricing')
+      return
+    }
+    if (!user.is_verified) {
+      if (typeof window !== 'undefined') {
+        sessionStorage.setItem(POST_VERIFY_REDIRECT_KEY, '/pricing')
+      }
+      void router.push('/auth/verify-email-pending')
+      return
+    }
+
     setIsUpgrading(true)
     try {
-      // TODO: call subscriptionService.createCheckout({ billing, paymentMethod: paymentTab })
-      await new Promise((r) => setTimeout(r, 1000))
+      const res = await apiClient.post<{
+        checkout_url: string
+        reference:    string
+        provider:     PaymentProvider
+        currency:     'USD' | 'NGN'
+        amount:       string
+      }>(
+        '/billing/checkout/',
+        { billing_cycle: cycle },
+        countryOverride ? { params: { country: countryOverride } } : undefined,
+      )
+
+      const checkoutUrl = res.data?.checkout_url
+      if (!checkoutUrl) {
+        throw new Error('Checkout URL missing from server response.')
+      }
+
       toast.success('Redirecting to checkout…')
-      // router.push(checkoutUrl)
-    } catch {
-      toast.error('Failed to start checkout. Please try again.')
-    } finally {
+      window.location.assign(checkoutUrl)
+    } catch (err: unknown) {
+      toast.error(getApiErrorMessage(err, 'Failed to start checkout. Please try again.'))
       setIsUpgrading(false)
     }
   }
 
-  if (isPremium) {
+  const handleConfirmCancel = async () => {
+    setIsCancellingSub(true)
+    try {
+      const res = await apiClient.post<{ subscription: Subscription; detail?: string }>(
+        '/billing/cancel/',
+      )
+      const updated = extractSubscription(res.data)
+      if (updated) {
+        setSubscription(updated)
+      } else {
+        await fetchSubscription()
+      }
+      setShowCancelModal(false)
+      toast.success(
+        res.data?.detail ?? 'Subscription scheduled for cancellation at the end of the current period.',
+      )
+    } catch (err: unknown) {
+      toast.error(getApiErrorMessage(err, 'Failed to cancel subscription. Please try again.'))
+    } finally {
+      setIsCancellingSub(false)
+    }
+  }
+
+  if (isVerifyingPayment) {
     return (
-      <div className="max-w-lg mx-auto text-center py-16 flex flex-col items-center gap-5">
-        <div className="w-16 h-16 rounded-full bg-premium-50 flex items-center justify-center">
-          <Crown className="w-8 h-8 text-premium-600" aria-hidden="true" />
-        </div>
+      <div className="max-w-md mx-auto py-20 flex flex-col items-center text-center gap-4">
+        <Spinner size="lg" label="Verifying payment…" />
         <div>
-          <h1 className="text-heading-xl text-[var(--color-text-primary)] mb-2">You're on Premium</h1>
-          <p className="text-body-md text-[var(--color-text-secondary)]">
-            You have full access to all ClipMide features. Manage your subscription below.
+          <h1 className="text-heading-lg text-[var(--color-text-primary)] mb-1">
+            Confirming your payment
+          </h1>
+          <p className="text-body-sm text-[var(--color-text-secondary)]">
+            Please wait while we verify your checkout and activate your Premium benefits.
           </p>
         </div>
-        <div className="w-full bg-[var(--color-bg-secondary)] rounded-xl p-5 text-left flex flex-col gap-3">
-          <div className="flex items-center justify-between">
-            <span className="text-body-sm text-[var(--color-text-secondary)]">Plan</span>
-            <Badge variant="premium">Premium</Badge>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-body-sm text-[var(--color-text-secondary)]">Billing</span>
-            <span className="text-body-sm font-medium text-[var(--color-text-primary)]">$96 / year</span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-body-sm text-[var(--color-text-secondary)]">Next renewal</span>
-            <span className="text-body-sm font-medium text-[var(--color-text-primary)]">Jan 15, 2026</span>
-          </div>
-        </div>
-        <Button variant="danger" size="md" onClick={() => toast.info('Contact support to cancel.')}>
-          Cancel subscription
-        </Button>
       </div>
     )
   }
 
+  if (isPremium) {
+    return (
+      <PremiumSubscriptionView
+        user={user}
+        subscription={subscription}
+        subLoading={subLoading}
+        subError={subError}
+        pricing={pricing}
+        isUpgrading={isUpgrading}
+        isCancellingSub={isCancellingSub}
+        showCancelModal={showCancelModal}
+        onRetrySub={() => { void fetchSubscription() }}
+        onExtendPass={(cycle) => { void handleCheckout(cycle) }}
+        onOpenCancelModal={() => setShowCancelModal(true)}
+        onCloseCancelModal={() => setShowCancelModal(false)}
+        onConfirmCancel={() => { void handleConfirmCancel() }}
+      />
+    )
+  }
+
+  if (contextLoading && !billingContext && !contextError) {
+    return <PricingLoadingState />
+  }
+
+  const premiumFeatures = buildPremiumFeatures(pricing.monthlyCredits)
+
   return (
     <div className="max-w-content mx-auto flex flex-col gap-8">
+      {/* Error banner if regional context fails */}
+      {contextError && (
+        <div
+          role="alert"
+          className="max-w-3xl mx-auto w-full rounded-xl border border-danger-200 bg-danger-50 text-danger-800 px-4 py-3 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-danger-600" aria-hidden="true" />
+            <p className="text-body-sm">
+              {contextError} Showing standard USD pricing below.
+            </p>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+            onClick={() => { void fetchBillingContext() }}
+          >
+            Retry
+          </Button>
+        </div>
+      )}
 
       {/* Header */}
       <div className="text-center">
-        <h1 className="text-display-md text-[var(--color-text-primary)] mb-3">Simple, transparent pricing</h1>
+        <h1 className="text-display-md text-[var(--color-text-primary)] mb-3">
+          Simple, transparent pricing
+        </h1>
         <p className="text-body-lg text-[var(--color-text-secondary)] max-w-lg mx-auto">
           Start free. Upgrade when you're ready to unlock everything.
         </p>
@@ -288,12 +1080,19 @@ export default function PricingPage() {
       {/* Billing toggle */}
       <div className="flex items-center justify-center gap-3">
         <button
+          type="button"
           onClick={() => setBilling('monthly')}
-          className={cn('text-body-sm font-medium transition-colors', billing === 'monthly' ? 'text-[var(--color-text-primary)]' : 'text-[var(--color-text-tertiary)]')}
+          className={cn(
+            'text-body-sm font-medium transition-colors',
+            billing === 'monthly'
+              ? 'text-[var(--color-text-primary)]'
+              : 'text-[var(--color-text-tertiary)]',
+          )}
         >
           Monthly
         </button>
         <button
+          type="button"
           onClick={() => setBilling(billing === 'monthly' ? 'yearly' : 'monthly')}
           className={cn(
             'relative w-12 h-6 rounded-full transition-colors',
@@ -303,70 +1102,101 @@ export default function PricingPage() {
           role="switch"
           aria-checked={billing === 'yearly'}
         >
-          <span className={cn(
-            'absolute top-1 w-4 h-4 rounded-full bg-white transition-[left] duration-base',
-            billing === 'yearly' ? 'left-7' : 'left-1',
-          )} />
+          <span
+            className={cn(
+              'absolute top-1 w-4 h-4 rounded-full bg-white transition-[left] duration-base',
+              billing === 'yearly' ? 'left-7' : 'left-1',
+            )}
+          />
         </button>
         <div className="flex items-center gap-2">
           <button
+            type="button"
             onClick={() => setBilling('yearly')}
-            className={cn('text-body-sm font-medium transition-colors', billing === 'yearly' ? 'text-[var(--color-text-primary)]' : 'text-[var(--color-text-tertiary)]')}
+            className={cn(
+              'text-body-sm font-medium transition-colors',
+              billing === 'yearly'
+                ? 'text-[var(--color-text-primary)]'
+                : 'text-[var(--color-text-tertiary)]',
+            )}
           >
             Yearly
           </button>
-          <Badge variant="success" size="sm">Save 33%</Badge>
+          <Badge variant="success" size="sm">Save {pricing.savingsPct}%</Badge>
         </div>
       </div>
 
       {/* Plan cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-3xl mx-auto w-full">
-        {PLANS.map((plan) => (
-          <PlanCard
-            key={plan.id}
-            plan={plan}
-            billing={billing}
-            onUpgrade={() => setShowPayment(true)}
-            isCurrentPlan={!isPremium}
-          />
-        ))}
+        <PlanCard
+          id="free"
+          name="Free"
+          description="Perfect for trying ClipMide and light personal use."
+          cta="Current plan"
+          highlighted={false}
+          monthlyPrice={0}
+          yearlyPrice={0}
+          currency={pricing.currency}
+          savingsPct={0}
+          features={FREE_FEATURES}
+          billing={billing}
+          isCurrentPlan={!isPremium}
+        />
+        <PlanCard
+          id="premium"
+          name="Premium"
+          description="For serious learners, researchers, and content creators."
+          cta="Upgrade to Premium"
+          highlighted={true}
+          monthlyPrice={pricing.monthlyAmount}
+          yearlyPrice={pricing.yearlyAmount}
+          currency={pricing.currency}
+          savingsPct={pricing.savingsPct}
+          features={premiumFeatures}
+          billing={billing}
+          isCurrentPlan={false}
+          isUpgrading={isUpgrading}
+          onUpgrade={() => { void handleCheckout(billing) }}
+        />
       </div>
 
-      {/* Payment method section */}
-      {showPayment && (
-        <div className="max-w-md mx-auto w-full bg-[var(--color-bg-primary)] border border-[var(--color-border-tertiary)] rounded-xl p-6 flex flex-col gap-5 animate-slide-up">
-          <div>
-            <h3 className="text-heading-md text-[var(--color-text-primary)] mb-1">Complete your upgrade</h3>
-            <p className="text-body-sm text-[var(--color-text-secondary)]">
-              {billing === 'yearly' ? 'Billed $96/year' : 'Billed $12/month'} · Cancel anytime
-            </p>
-          </div>
-          <PaymentMethodTabs active={paymentTab} onChange={setPaymentTab} />
-          <Button
-            variant="primary"
-            size="lg"
-            fullWidth
-            loading={isUpgrading}
-            leftIcon={<Zap className="w-4 h-4" />}
-            onClick={handleUpgrade}
-          >
-            {isUpgrading ? 'Redirecting to checkout…' : 'Proceed to checkout'}
-          </Button>
-          <p className="text-caption text-[var(--color-text-tertiary)] text-center">
-            Secured by {paymentTab === 'card' ? 'Stripe' : paymentTab === 'flutterwave' ? 'Flutterwave' : 'Paystack'} · 256-bit encryption
-          </p>
-        </div>
-      )}
+      {/* Option B Geo-Matched Checkout Box */}
+      <MatchedCheckoutCard
+        billing={billing}
+        currency={pricing.currency}
+        providerName={pricing.providerName}
+        countryCode={pricing.countryCode}
+        isRecurring={pricing.isRecurring}
+        simulatedMode={pricing.simulatedMode}
+        monthlyAmount={pricing.monthlyAmount}
+        yearlyAmount={pricing.yearlyAmount}
+        savingsPct={pricing.savingsPct}
+        isUpgrading={isUpgrading}
+        hasContext={Boolean(billingContext)}
+        onCheckout={() => { void handleCheckout(billing) }}
+      />
 
       {/* FAQ */}
       <div className="max-w-2xl mx-auto w-full">
         <h2 className="text-heading-lg text-[var(--color-text-primary)] mb-5 text-center">FAQ</h2>
         <div className="flex flex-col gap-3">
           {[
-            { q: 'Can I cancel anytime?',         a: 'Yes — cancel with one click. Your Premium access continues until the end of the billing period.' },
-            { q: 'What payment methods do you accept?', a: 'We accept all major cards via Stripe, and also Flutterwave and Paystack for African users (covering 34+ African countries).' },
-            { q: 'Is the free plan really free?',  a: 'Yes, completely. No credit card required. The free plan stays free forever with its limits.' },
-            { q: 'What happens to my files if I downgrade?', a: 'Your YouTube references are kept. Server-stored files are archived for 30 days then deleted.' },
+            {
+              q: 'Can I cancel anytime?',
+              a: 'Yes — recurring subscriptions can be cancelled in one click and remain active through the end of the current period. Regional passes automatically expire with no recurring charges.',
+            },
+            {
+              q: 'What payment methods do you accept?',
+              a: 'Your checkout automatically routes to the best local gateway: Paystack (Cards, Bank Transfer, USSD & mobile wallets in NGN) in Nigeria, Flutterwave (Cards & Mobile Money) across Africa, and Stripe worldwide.',
+            },
+            {
+              q: 'Is the free plan really free?',
+              a: 'Yes, completely. No credit card required. The free plan stays free forever with its limits.',
+            },
+            {
+              q: 'What happens to my files if I downgrade?',
+              a: 'Your YouTube references are kept. Server-stored files are archived for 30 days then deleted.',
+            },
           ].map(({ q, a }) => (
             <div key={q} className="bg-[var(--color-bg-secondary)] rounded-lg p-4">
               <p className="text-body-sm font-medium text-[var(--color-text-primary)] mb-1">{q}</p>
