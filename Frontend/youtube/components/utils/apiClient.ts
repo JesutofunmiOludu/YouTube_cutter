@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { useAuthStore } from '@/store/auth.store'
 import type { UserVideo } from '@/types'
+import { isPublicAuthRequest } from '../../utils/authErrors'
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -15,7 +16,7 @@ export const apiClient = axios.create({
 apiClient.interceptors.request.use(
   (config) => {
     const token = useAuthStore.getState().token
-    if (token) {
+    if (token && !isPublicAuthRequest(config.url)) {
       config.headers.Authorization = `Bearer ${token}`
     }
     return config
@@ -32,9 +33,7 @@ apiClient.interceptors.response.use(
       error.response?.status === 401 &&
       originalRequest &&
       !originalRequest._retry &&
-      !originalRequest.url?.includes('/auth/login/') &&
-      !originalRequest.url?.includes('/auth/register/') &&
-      !originalRequest.url?.includes('/auth/refresh/')
+      !isPublicAuthRequest(originalRequest.url)
     ) {
       originalRequest._retry = true
       try {
@@ -89,6 +88,7 @@ apiClient.interceptors.response.use(
 /** Extract human-readable error message from DRF / custom_exception_handler payloads. */
 export function getApiErrorMessage(err: any, fallback = 'An unexpected error occurred.'): string {
   const errPayload = err?.response?.data?.error
+  if (typeof errPayload === 'string' && errPayload) return errPayload
   const detailMsg = errPayload?.details?.[0]?.message
   if (detailMsg) return String(detailMsg)
   if (errPayload?.message && errPayload.message !== 'Request validation failed.') {

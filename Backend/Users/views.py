@@ -115,11 +115,12 @@ def send_user_verification_email(user):
 # ── POST /api/auth/register/ ───────────────────────────────
 class RegisterView(generics.CreateAPIView):
     """Create a new user account and dispatch verification email."""
-    queryset           = User.objects.all()
-    serializer_class   = RegisterSerializer
-    permission_classes = [permissions.AllowAny]
-    throttle_classes   = [ScopedRateThrottle]
-    throttle_scope     = 'register'
+    queryset               = User.objects.all()
+    serializer_class       = RegisterSerializer
+    authentication_classes = ()
+    permission_classes     = [permissions.AllowAny]
+    throttle_classes       = [ScopedRateThrottle]
+    throttle_scope         = 'register'
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -226,9 +227,10 @@ class VerifyEmailView(APIView):
     Verify user email with uid and HMAC token.
     On success: marks user verified and returns fresh JWT tokens (auto-login).
     """
-    permission_classes = [permissions.AllowAny]
-    throttle_classes   = [ScopedRateThrottle]
-    throttle_scope     = 'auth'
+    authentication_classes = ()
+    permission_classes     = [permissions.AllowAny]
+    throttle_classes       = [ScopedRateThrottle]
+    throttle_scope         = 'auth'
 
     def post(self, request):
         serializer = VerifyEmailSerializer(data=request.data)
@@ -274,9 +276,10 @@ class GoogleSocialAuthView(APIView):
     verify it by calling Google's userinfo endpoint, then get-or-create
     a User and return a JWT pair identical in shape to the email-login response.
     """
-    permission_classes = [permissions.AllowAny]
-    throttle_classes   = [ScopedRateThrottle]
-    throttle_scope     = 'auth'
+    authentication_classes = ()
+    permission_classes     = [permissions.AllowAny]
+    throttle_classes       = [ScopedRateThrottle]
+    throttle_scope         = 'auth'
 
     def post(self, request):
         access_token = request.data.get('access_token')

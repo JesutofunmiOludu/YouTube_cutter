@@ -51,6 +51,18 @@ class RegisterViewTest(APITestCase):
         res = self.client.post(self.url, {'email': 'c@c.com'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_register_ignores_stale_or_invalid_bearer_token(self):
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer stale.invalid.jwt')
+        res = self.client.post(self.url, {
+            'email':      'staleheader@example.com',
+            'first_name': 'Stale',
+            'last_name':  'Header',
+            'password':   'SecurePass123!',
+            'password2':  'SecurePass123!',
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertIn('access', res.data)
+
 
 class LoginViewTest(APITestCase):
     url = '/api/auth/login/'
@@ -147,3 +159,19 @@ class EmailVerificationTest(APITestCase):
         self.user.save()
         verified_token = CustomTokenObtainPairSerializer.get_token(self.user)
         self.assertTrue(verified_token['is_verified'])
+
+    def test_verify_email_ignores_invalid_bearer_token(self):
+        uid = urlsafe_base64_encode(force_bytes(self.user.pk))
+        token = default_token_generator.make_token(self.user)
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer expired.invalid.jwt')
+
+        res = self.client.post('/api/auth/verify-email/', {
+            'uid': uid,
+            'token': token,
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+    def test_google_auth_ignores_invalid_bearer_token(self):
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer expired.invalid.jwt')
+        res = self.client.post('/api/auth/social/google/', {}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)

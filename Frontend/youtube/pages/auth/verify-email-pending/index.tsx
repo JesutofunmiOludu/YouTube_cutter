@@ -18,7 +18,7 @@ import { useRouter } from 'next/router'
 import AuthLayout from '@components/layout/AuthLayout'
 import { Button } from '@components/ui/Button'
 import { useAuthStore } from '@/store/auth.store'
-import { apiClient } from '@/utils/apiClient'
+import { apiClient, getApiErrorMessage } from '@/utils/apiClient'
 import { useToast } from '@components/ui/Toast'
 
 const RESEND_COOLDOWN_SECONDS = 60
@@ -61,12 +61,12 @@ const VerifyEmailPendingPage: React.FC = () => {
         toast.success('Verification email sent! Check your inbox 📬')
         setCooldown(RESEND_COOLDOWN_SECONDS)
       } catch (err: unknown) {
-        const apiErr = err as { response?: { data?: { error?: string; detail?: string } } }
-        const msg =
-          apiErr?.response?.data?.error ??
-          apiErr?.response?.data?.detail ??
-          'Could not send verification email. Please try again later.'
-        toast.error(msg)
+        const statusCode = (err as { response?: { status?: number } })?.response?.status
+        if (statusCode !== 429) {
+          toast.error(
+            getApiErrorMessage(err, 'Could not send verification email. Please try again later.')
+          )
+        }
       } finally {
         setIsSending(false)
       }

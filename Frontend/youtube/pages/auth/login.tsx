@@ -9,12 +9,14 @@
 //  - Both login and register forms live on this single page
 // ============================================================
 
-import React, { useState }          from 'react'
+import React, { useState, useEffect } from 'react'
 import Link                         from 'next/link'
 import { useRouter }                from 'next/router'
 import { useForm }                  from 'react-hook-form'
-import { apiClient }                from '@/utils/apiClient'
+import type { FieldValues, Path, UseFormReturn } from 'react-hook-form'
+import { apiClient, getApiErrorMessage } from '@/utils/apiClient'
 import { getSafeRedirectPath }      from '../../utils/redirect'
+import { extractApiFieldErrors }    from '../../utils/authErrors'
 import { useAuthStore }             from '@/store/auth.store'
 import { useToast }                 from '@components/ui/Toast'
 import { useGoogleAuth }            from '@/hooks/useGoogleAuth'
@@ -23,6 +25,15 @@ import { Button }                   from '@components/ui/Button'
 import type { LoginFormValues, RegisterFormValues } from '@/types'
 
 export const POST_VERIFY_REDIRECT_KEY = 'vidmind_post_verify_redirect'
+
+const LOGIN_FIELDS = new Set<keyof LoginFormValues>(['email', 'password'])
+const REGISTER_FIELDS = new Set<keyof RegisterFormValues>([
+  'first_name',
+  'last_name',
+  'email',
+  'password',
+  'confirm_password',
+])
 
 // ── Google icon ──────────────────────────────────────────────
 const GoogleIcon = () => (
@@ -99,6 +110,34 @@ export default function AuthPage() {
   const { handleGoogleLogin: googleLogin,    gisLoading: googleLoginLoading }    = useGoogleAuth({ redirectTo: from })
   const { handleGoogleLogin: googleRegister, gisLoading: googleRegisterLoading } = useGoogleAuth({ redirectTo: postVerifyRedirect })
 
+  const [isRegisterMode, setIsRegisterMode] = useState(false)
+
+  useEffect(() => {
+    if (!router.isReady) return
+    setIsRegisterMode(router.query.mode === 'register')
+  }, [router.isReady, router.query.mode])
+
+  const applyFormErrors = <T extends FieldValues>(
+    err: unknown,
+    form: UseFormReturn<T>,
+    allowedFields: Set<keyof T>,
+    fallbackMessage: string,
+    fieldAliases?: Record<string, string>
+  ) => {
+    const fieldErrors = extractApiFieldErrors(err, fieldAliases)
+    let matchedField = false
+    for (const [field, message] of Object.entries(fieldErrors)) {
+      if (allowedFields.has(field as keyof T)) {
+        form.setError(field as Path<T>, { message })
+        matchedField = true
+      }
+    }
+    const statusCode = (err as { response?: { status?: number } })?.response?.status
+    if (!matchedField && statusCode !== 429) {
+      toast.error(getApiErrorMessage(err, fallbackMessage))
+    }
+  }
+
   // ── Login form ─────────────────────────────────────────────
   const loginForm = useForm<LoginFormValues>({ defaultValues: { email: '', password: '' } })
   const onLogin = async (values: LoginFormValues) => {
@@ -109,11 +148,7 @@ export default function AuthPage() {
       toast.success('Welcome back!')
       router.replace(from)
     } catch (err: unknown) {
-      const data = (err as any)?.response?.data ?? {}
-      if (data.email)            loginForm.setError('email',    { message: data.email[0] })
-      if (data.password)         loginForm.setError('password', { message: data.password[0] })
-      if (data.non_field_errors) toast.error(data.non_field_errors[0] ?? 'Login failed')
-      else if (!data.email && !data.password) toast.error('Invalid email or password')
+      applyFormErrors(err, loginForm, LOGIN_FIELDS, 'Invalid email or password')
     }
   }
 
@@ -138,14 +173,11 @@ export default function AuthPage() {
       if (typeof window !== 'undefined') sessionStorage.setItem(POST_VERIFY_REDIRECT_KEY, postVerifyRedirect)
       router.replace('/auth/verify-email-pending')
     } catch (err: unknown) {
-      const data = (err as any)?.response?.data ?? {}
-      if (data.email)            registerForm.setError('email',    { message: data.email[0] })
-      if (data.password)         registerForm.setError('password', { message: data.password[0] })
-      if (data.non_field_errors) toast.error(data.non_field_errors[0] ?? 'Registration failed')
+      applyFormErrors(err, registerForm, REGISTER_FIELDS, 'Registration failed. Please try again.', {
+        password2: 'confirm_password',
+      })
     }
   }
-
-  const startOnRegister = router.query.mode === 'register'
 
   /* ── Shared inline style objects ── */
   const S = {
@@ -278,7 +310,13 @@ export default function AuthPage() {
         <div style={S.card}>
 
           {/* State brain: hidden checkbox */}
-          <input type="checkbox" id={toggleId} defaultChecked={startOnRegister} aria-hidden="true" />
+          <input
+            type="checkbox"
+            id={toggleId}
+            checked={isRegisterMode}
+            onChange={(e) => setIsRegisterMode(e.target.checked)}
+            aria-hidden="true"
+          />
 
           {/* ── Sliding hero image panel ── */}
           <div className="cm-hero-panel" style={S.heroPanel} aria-hidden="true" />

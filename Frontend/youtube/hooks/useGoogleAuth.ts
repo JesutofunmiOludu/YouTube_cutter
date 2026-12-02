@@ -15,7 +15,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useRouter }    from 'next/router'
 import { useAuthStore } from '@/store/auth.store'
-import { apiClient }    from '@/utils/apiClient'
+import { apiClient, getApiErrorMessage } from '@/utils/apiClient'
 import { useToast }     from '@components/ui/Toast'
 
 // ── Types ─────────────────────────────────────────────────
@@ -96,8 +96,7 @@ export function useGoogleAuth({ redirectTo = '/dashboard' }: UseGoogleAuthOption
       toast.success(`Welcome, ${user.first_name || 'back'}!`)
       router.replace(redirectTo)
     } catch (err: unknown) {
-      const apiErr = err as { response?: { data?: { error?: string } } }
-      toast.error(apiErr?.response?.data?.error ?? 'Google sign-in failed.')
+      toast.error(getApiErrorMessage(err, 'Google sign-in failed.'))
     } finally {
       setGisLoading(false)
     }

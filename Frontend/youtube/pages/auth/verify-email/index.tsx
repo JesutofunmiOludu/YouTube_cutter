@@ -22,7 +22,7 @@ import { useRouter } from 'next/router'
 import AuthLayout from '@components/layout/AuthLayout'
 import { Button } from '@components/ui/Button'
 import { useAuthStore } from '@/store/auth.store'
-import { apiClient } from '@/utils/apiClient'
+import { apiClient, getApiErrorMessage } from '@/utils/apiClient'
 import { useToast } from '@components/ui/Toast'
 
 type VerifyState = 'loading' | 'success' | 'error'
@@ -84,10 +84,8 @@ const VerifyEmailPage: React.FC = () => {
       } catch (err: unknown) {
         if (controller.signal.aborted) return
         setState('error')
-        const apiErr = err as { response?: { data?: { error?: string } } }
         setErrorMessage(
-          apiErr?.response?.data?.error ??
-            'This verification link has expired or has already been used.'
+          getApiErrorMessage(err, 'This verification link has expired or has already been used.')
         )
       }
     }
