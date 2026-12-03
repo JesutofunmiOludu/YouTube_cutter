@@ -1,13 +1,21 @@
+import logging
+from pathlib import Path
+from urllib.parse import urlparse
+
 from django.contrib.auth import get_user_model
 from django.contrib.auth.tokens import default_token_generator
+from django.db import transaction
+from django.utils import timezone
 from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
 from django.utils.encoding import force_bytes, force_str
 from django.core.mail import send_mail
 from django.conf import settings
 from rest_framework import generics, permissions, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.throttling import ScopedRateThrottle
+from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 from rest_framework_simplejwt.exceptions import TokenError
@@ -15,11 +23,15 @@ import requests as http_requests
 
 from .models import SocialAuth
 from .serializers import (
+    DeleteAccountSerializer,
     RegisterSerializer,
     UserProfileSerializer,
     CustomTokenObtainPairSerializer,
     VerifyEmailSerializer,
+    user_has_password,
 )
+
+logger = logging.getLogger(__name__)
 
 User = get_user_model()
 
@@ -327,6 +339,9 @@ class GoogleSocialAuthView(APIView):
                 'is_verified': True,   # Google accounts are pre-verified
             },
         )
+        if user_created:
+            user.set_unusable_password()
+            user.save(update_fields=['password'])
 
         # Update avatar/name if changed
         if not user_created:
@@ -360,3 +375,140 @@ class GoogleSocialAuthView(APIView):
             'access':  str(refresh.access_token),
             'refresh': str(refresh),
         }, status=status.HTTP_200_OK)
+
+
+def _collect_user_cut_files(user) -> list[Path]:
+    """Collect existing local media files in CUTS_DIR belonging strictly to `user`."""
+    from videos.models import UserVideo, VideoCut
+
+    cuts_dir = Path(settings.CUTS_DIR).resolve()
+    if not cuts_dir.exists():
+        return []
+
+    collected: set[Path] = set()
+
+    def _add_if_safe(candidate: Path) -> None:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return
+        if resolved.is_relative_to(cuts_dir) and resolved.is_file():
+            collected.add(resolved)
+
+    user_video_ids = list(
+        UserVideo.objects.filter(user=user).values_list('id', flat=True)
+    )
+    for uv_id in user_video_ids:
+        for pattern in (f'{uv_id}_*', f'highlight_{uv_id}_*'):
+            for path in cuts_dir.glob(pattern):
+                _add_if_safe(path)
+
+    cuts = VideoCut.objects.filter(user_video__user=user).values_list('id', 'download_url')
+    for cut_id, download_url in cuts:
+        for path in cuts_dir.glob(f'{cut_id}_*'):
+            _add_if_safe(path)
+        if download_url:
+            parsed_path = urlparse(str(download_url)).path
+            if '/cuts/' in parsed_path:
+                filename = Path(parsed_path).name
+                if filename:
+                    _add_if_safe(cuts_dir / filename)
+
+    return sorted(collected)
+
+
+def _unlink_paths(paths: list[Path]) -> None:
+    """Best-effort file cleanup after DB transaction commits."""
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning('Failed to delete user media file %s: %s', path, exc)
+
+
+# ── POST /api/auth/delete-account/ ─────────────────────────
+class DeleteAccountView(APIView):
+    """
+    Permanently delete the authenticated user's account and associated data.
+    Blocked with 409 Conflict if an unexpired paid subscription is active.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes   = [ScopedRateThrottle]
+    throttle_scope     = 'auth'
+
+    def post(self, request):
+        from billing.models import Subscription
+        from billing.services import UsageService
+
+        with transaction.atomic():
+            try:
+                locked_user = User.objects.select_for_update().get(pk=request.user.pk)
+            except User.DoesNotExist:
+                return Response(
+                    {'error': {'code': 'unauthorized', 'message': 'User account not found.'}},
+                    status=status.HTTP_401_UNAUTHORIZED,
+                )
+
+            now = timezone.now()
+            active_sub = (
+                Subscription.objects.select_for_update()
+                .filter(
+                    user=locked_user,
+                    status__in=[
+                        Subscription.Status.ACTIVE,
+                        Subscription.Status.TRIALING,
+                    ],
+                    current_period_end__gt=now,
+                )
+                .exclude(plan__name__iexact='free')
+                .select_related('plan')
+                .order_by('-current_period_end')
+                .first()
+            )
+            if active_sub is not None:
+                period_end_date = active_sub.current_period_end.date().isoformat()
+                return Response(
+                    {
+                        'error': {
+                            'code': 'active_subscription',
+                            'message': (
+                                f'Your subscription is active until {period_end_date}. '
+                                'You can delete your account once your billing period ends.'
+                            ),
+                        },
+                        'current_period_end': active_sub.current_period_end.isoformat(),
+                        'is_recurring': active_sub.is_recurring,
+                        'cancelled_at': (
+                            active_sub.cancelled_at.isoformat()
+                            if active_sub.cancelled_at
+                            else None
+                        ),
+                        'payment_provider': active_sub.payment_provider,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            serializer = DeleteAccountSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+
+            if user_has_password(locked_user):
+                current_password = serializer.validated_data.get('current_password', '')
+                if not current_password:
+                    raise ValidationError({'current_password': ['Current password is required.']})
+                if not locked_user.check_password(current_password):
+                    raise ValidationError({'current_password': ['Current password is incorrect.']})
+
+            cut_files = _collect_user_cut_files(locked_user)
+            user_pk = locked_user.pk
+
+            OutstandingToken.objects.filter(user=locked_user).delete()
+            locked_user.delete()
+
+            transaction.on_commit(
+                lambda _paths=cut_files, _pk=user_pk: (
+                    _unlink_paths(_paths),
+                    UsageService.invalidate_premium_cache(_pk),
+                )
+            )
+
+        return Response({'message': 'Account deleted successfully.'}, status=status.HTTP_200_OK)

@@ -34,6 +34,12 @@ class RegisterSerializer(serializers.ModelSerializer):
         return User.objects.create_user(**validated_data)
 
 
+# ── Helpers ────────────────────────────────────────────────
+def user_has_password(user) -> bool:
+    """Return True only when user has a non-empty usable password hash."""
+    return bool(getattr(user, 'password', '')) and user.has_usable_password()
+
+
 # ── User profile (read + update) ───────────────────────────
 class UserProfileSerializer(serializers.ModelSerializer):
     language      = LanguageSerializer(read_only=True)
@@ -48,16 +54,23 @@ class UserProfileSerializer(serializers.ModelSerializer):
     full_name         = serializers.CharField(read_only=True)
     subscription_tier = serializers.CharField(read_only=True)
     is_premium        = serializers.BooleanField(read_only=True)
+    has_password      = serializers.SerializerMethodField()
 
     class Meta:
         model  = User
         fields = (
             'id', 'email', 'first_name', 'last_name', 'full_name',
             'avatar_url', 'country_code', 'language', 'language_code',
-            'subscription_tier', 'is_premium', 'credits_balance',
+            'subscription_tier', 'is_premium', 'has_password', 'credits_balance',
             'is_verified', 'created_at', 'updated_at',
         )
-        read_only_fields = ('id', 'email', 'subscription_tier', 'is_premium', 'credits_balance', 'is_verified', 'created_at', 'updated_at')
+        read_only_fields = (
+            'id', 'email', 'subscription_tier', 'is_premium', 'has_password',
+            'credits_balance', 'is_verified', 'created_at', 'updated_at',
+        )
+
+    def get_has_password(self, obj) -> bool:
+        return user_has_password(obj)
 
 
 # ── Custom JWT claims ──────────────────────────────────────
@@ -83,3 +96,28 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
 class VerifyEmailSerializer(serializers.Serializer):
     uid   = serializers.CharField(required=True, error_messages={'required': 'UID is required.'})
     token = serializers.CharField(required=True, error_messages={'required': 'Verification token is required.'})
+
+
+# ── Account deletion serializer ─────────────────────────────
+class DeleteAccountSerializer(serializers.Serializer):
+    confirmation = serializers.CharField(
+        required=True,
+        allow_blank=False,
+        error_messages={
+            'required': 'Type DELETE to confirm account deletion.',
+            'blank': 'Type DELETE to confirm account deletion.',
+        },
+    )
+    current_password = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        trim_whitespace=False,
+        write_only=True,
+        default='',
+    )
+
+    def validate_confirmation(self, value: str) -> str:
+        normalized = value.strip()
+        if normalized != 'DELETE':
+            raise serializers.ValidationError('Type DELETE to confirm account deletion.')
+        return normalized

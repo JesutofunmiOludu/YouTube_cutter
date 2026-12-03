@@ -9,6 +9,7 @@ from .views import (
     GoogleSocialAuthView,
     SendVerificationEmailView,
     VerifyEmailView,
+    DeleteAccountView,
 )
 
 urlpatterns = [
@@ -17,6 +18,7 @@ urlpatterns = [
     path('refresh/',           TokenRefreshView.as_view(),           name='auth-refresh'),
     path('logout/',            LogoutView.as_view(),                name='auth-logout'),
     path('me/',                MeView.as_view(),                    name='auth-me'),
+    path('delete-account/',    DeleteAccountView.as_view(),         name='auth-delete-account'),
     path('social/google/',     GoogleSocialAuthView.as_view(),      name='auth-google'),
     path('send-verification/', SendVerificationEmailView.as_view(), name='auth-send-verification'),
     path('verify-email/',      VerifyEmailView.as_view(),           name='auth-verify-email'),
