@@ -1,20 +1,28 @@
 'use client'
 
 // src/app/(app)/settings/page.tsx
-import { useState }   from 'react'
-import { useRouter }  from 'next/router'
-import { useForm }    from 'react-hook-form'
+import { useState, useEffect, useCallback } from 'react'
+import Link                                   from 'next/link'
+import { useRouter }                          from 'next/router'
+import { useForm }                            from 'react-hook-form'
 import {
   User, Lock, CreditCard, Trash2,
-  Camera, Check, Globe, Apple, Users,
+  Camera, Check, Globe, Apple, Users, AlertCircle,
   LucideIcon
 } from 'lucide-react'
 import { cn }          from '@/utils/cn'
+import { apiClient, getApiErrorMessage } from '@/utils/apiClient'
+import { extractApiFieldErrors } from '../../utils/authErrors'
+import {
+  canSubmitDeleteAccount,
+  parseActivePaidSubscription,
+  type ActivePaidSubscriptionInfo,
+} from '../../utils/accountDeletion'
 import { Button }      from '@/components/ui/Button'
 import { Input }       from '@/components/ui/Input'
 import { Badge }       from '@/components/ui/Badge'
 import { Avatar }      from '@/components/ui/Avatar'
-import { ConfirmModal } from '@/components/ui/Modal'
+import { Modal }       from '@/components/ui/Modal'
 import { useToast }    from '@/components/ui/Toast'
 import { useAuthStore } from '@/store/auth.store'
 import { AppShell }    from '@/components/layout/AppShell'
@@ -293,49 +301,271 @@ function SubscriptionSection() {
 
 // ── Danger zone ───────────────────────────────────────────
 
-function DangerZoneSection() {
-  const router    = useRouter()
-  const { clearAuth } = useAuthStore()
-  const { toast } = useToast()
-  const [showDelete, setShowDelete] = useState(false)
+function formatPeriodEndDate(iso: string): string {
+  const ts = Date.parse(iso)
+  if (!Number.isFinite(ts)) return iso
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day:   'numeric',
+    year:  'numeric',
+  }).format(new Date(ts))
+}
 
-  const handleDeleteAccount = async () => {
+function DangerZoneSection() {
+  const router = useRouter()
+  const { user, updateUser, clearAuth } = useAuthStore()
+  const { toast } = useToast()
+
+  const [statusState, setStatusState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [statusError, setStatusError] = useState('')
+  const [blockingSub, setBlockingSub] = useState<ActivePaidSubscriptionInfo | null>(null)
+
+  const [showDelete,        setShowDelete]        = useState(false)
+  const [confirmation,      setConfirmation]      = useState('')
+  const [currentPassword,   setCurrentPassword]   = useState('')
+  const [confirmationError, setConfirmationError] = useState('')
+  const [passwordError,     setPasswordError]     = useState('')
+  const [formError,         setFormError]         = useState('')
+  const [isDeleting,        setIsDeleting]        = useState(false)
+
+  const loadAccountDeletionStatus = useCallback(async () => {
+    setStatusState('loading')
+    setStatusError('')
     try {
-      // TODO: await userService.deleteAccount()
-      await new Promise((r) => setTimeout(r, 800))
+      const [subRes, meRes] = await Promise.all([
+        apiClient.get('/billing/subscription/'),
+        apiClient.get('/auth/me/'),
+      ])
+      if (meRes.data && typeof meRes.data === 'object') {
+        updateUser(meRes.data)
+      }
+      setBlockingSub(parseActivePaidSubscription(subRes.data))
+      setStatusState('ready')
+    } catch (err: unknown) {
+      setStatusError(getApiErrorMessage(err, 'Could not verify subscription eligibility.'))
+      setStatusState('error')
+    }
+  }, [updateUser])
+
+  useEffect(() => {
+    void loadAccountDeletionStatus()
+  }, [loadAccountDeletionStatus])
+
+  const resetModalState = () => {
+    setConfirmation('')
+    setCurrentPassword('')
+    setConfirmationError('')
+    setPasswordError('')
+    setFormError('')
+  }
+
+  const openModal = () => {
+    resetModalState()
+    setShowDelete(true)
+  }
+
+  const closeModal = () => {
+    if (isDeleting) return
+    setShowDelete(false)
+    resetModalState()
+  }
+
+  const requiresPassword = user?.has_password !== false
+  const canSubmit = canSubmitDeleteAccount({
+    confirmation,
+    hasPassword:             user?.has_password,
+    currentPassword,
+    hasBlockingSubscription: Boolean(blockingSub),
+    statusReady:             statusState === 'ready',
+    isSubmitting:            isDeleting,
+  })
+
+  const handleDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!canSubmit) return
+
+    setIsDeleting(true)
+    setConfirmationError('')
+    setPasswordError('')
+    setFormError('')
+
+    try {
+      const payload: Record<string, string> = {
+        confirmation: confirmation.trim(),
+      }
+      if (requiresPassword) {
+        payload.current_password = currentPassword
+      }
+
+      await apiClient.post('/auth/delete-account/', payload)
       clearAuth()
-      toast.success('Account deleted.')
-      router.push('/')
-    } catch {
-      toast.error('Failed to delete account. Contact support.')
+      toast.success('Your account has been permanently deleted.')
+      void router.replace('/')
+    } catch (err: unknown) {
+      const response = (err as { response?: { status?: number; data?: Record<string, unknown> } })?.response
+      if (response?.status === 409) {
+        const data = response.data
+        if (data && typeof data.current_period_end === 'string') {
+          setBlockingSub({
+            currentPeriodEnd: data.current_period_end,
+            isRecurring:      Boolean(data.is_recurring),
+            isCancelled:      Boolean(data.cancelled_at),
+            paymentProvider:  typeof data.payment_provider === 'string' ? data.payment_provider : '',
+          })
+          setStatusState('ready')
+        }
+        setShowDelete(false)
+        resetModalState()
+        toast.error(getApiErrorMessage(err, 'Account deletion is blocked until your active subscription ends.'))
+        return
+      }
+
+      const fieldErrors = extractApiFieldErrors(err)
+      if (fieldErrors.confirmation)     setConfirmationError(fieldErrors.confirmation)
+      if (fieldErrors.current_password) setPasswordError(fieldErrors.current_password)
+      if (!fieldErrors.confirmation && !fieldErrors.current_password) {
+        setFormError(getApiErrorMessage(err, 'Failed to delete account. Please try again.'))
+      }
+    } finally {
+      setIsDeleting(false)
     }
   }
 
   return (
     <Section title="Danger zone" description="Irreversible actions. Proceed with caution.">
-      <div className="flex items-center justify-between p-4 border border-danger-200 rounded-lg bg-danger-50">
-        <div>
-          <p className="text-body-sm font-medium text-danger-800">Delete account</p>
-          <p className="text-caption text-danger-600">
-            Permanently delete your account and all associated data. This cannot be undone.
-          </p>
-        </div>
-        <Button variant="danger" size="sm" leftIcon={<Trash2 className="w-3.5 h-3.5" />}
-          onClick={() => setShowDelete(true)}>
-          Delete
-        </Button>
+      <div className="flex flex-col gap-3">
+        {statusState === 'error' && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 p-4 border border-danger-200 rounded-lg bg-danger-50 text-danger-800"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-danger-600" aria-hidden="true" />
+              <p className="text-body-sm">{statusError}</p>
+            </div>
+            <Button variant="secondary" size="sm" onClick={() => void loadAccountDeletionStatus()}>
+              Retry
+            </Button>
+          </div>
+        )}
+
+        {statusState === 'ready' && blockingSub ? (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 border border-warning-200 rounded-lg bg-warning-50">
+            <div className="space-y-1">
+              <p className="text-body-sm font-medium text-warning-800">
+                Delete account blocked until {formatPeriodEndDate(blockingSub.currentPeriodEnd)}
+              </p>
+              <p className="text-caption text-warning-800">
+                {blockingSub.isRecurring && !blockingSub.isCancelled
+                  ? `Your subscription is active until ${formatPeriodEndDate(blockingSub.currentPeriodEnd)} with auto-renewal turned on. Cancel auto-renewal on the pricing page first, then return once your billing period ends.`
+                  : `Your subscription remains active until ${formatPeriodEndDate(blockingSub.currentPeriodEnd)}. You can permanently delete your account after that date.`}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Link
+                href="/pricing"
+                className="inline-flex items-center justify-center px-3 py-1.5 rounded-md text-body-sm font-medium border border-[var(--color-border-secondary)] bg-[var(--color-bg-primary)] text-[var(--color-text-primary)] hover:bg-[var(--color-bg-secondary)] transition-colors"
+              >
+                {blockingSub.isRecurring && !blockingSub.isCancelled ? 'Manage plan' : 'View billing'}
+              </Link>
+              <Button variant="danger" size="sm" leftIcon={<Trash2 className="w-3.5 h-3.5" />} disabled>
+                Delete
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-4 p-4 border border-danger-200 rounded-lg bg-danger-50">
+            <div>
+              <p className="text-body-sm font-medium text-danger-800">Delete account</p>
+              <p className="text-caption text-danger-600">
+                {statusState === 'loading'
+                  ? 'Checking subscription eligibility before enabling account deletion…'
+                  : 'Permanently delete your account and all associated data. This cannot be undone.'}
+              </p>
+            </div>
+            <Button
+              variant="danger"
+              size="sm"
+              leftIcon={<Trash2 className="w-3.5 h-3.5" />}
+              disabled={statusState !== 'ready'}
+              loading={statusState === 'loading'}
+              onClick={openModal}
+            >
+              Delete
+            </Button>
+          </div>
+        )}
       </div>
 
-      <ConfirmModal
-        open={showDelete}
-        onClose={() => setShowDelete(false)}
-        onConfirm={handleDeleteAccount}
-        title="Delete your account?"
-        description="This will permanently delete all your videos, cuts, chats, and research reports. This action cannot be undone."
-        confirmLabel="Yes, delete my account"
-        cancelLabel="Cancel"
-        variant="danger"
-      />
+      <Modal open={showDelete} onClose={closeModal} size="md" preventBackdropClose={isDeleting}>
+        <Modal.Header showClose={!isDeleting}>
+          <h3 className="text-heading-md text-[var(--color-text-primary)]">Delete your account?</h3>
+          <p className="text-body-sm text-[var(--color-text-secondary)] mt-1">
+            This action is permanent and cannot be undone.
+          </p>
+        </Modal.Header>
+
+        <form onSubmit={handleDeleteAccount}>
+          <Modal.Body className="flex flex-col gap-4">
+            <div className="rounded-lg border border-danger-200 bg-danger-50 p-3.5 text-caption text-danger-800">
+              This will permanently delete your profile, saved videos, generated cuts, transcriptions,
+              AI chats, research reports, and billing history.
+            </div>
+
+            {formError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-danger-200 bg-danger-50 p-3 text-body-sm text-danger-800"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-danger-600" aria-hidden="true" />
+                <span>{formError}</span>
+              </div>
+            )}
+
+            <Input
+              label="Type DELETE to confirm"
+              placeholder="DELETE"
+              autoComplete="off"
+              value={confirmation}
+              onChange={(e) => {
+                setConfirmation(e.target.value)
+                if (confirmationError) setConfirmationError('')
+              }}
+              error={confirmationError}
+              disabled={isDeleting}
+            />
+
+            {requiresPassword ? (
+              <Input
+                label="Current password"
+                type="password"
+                placeholder="Enter your current password"
+                autoComplete="current-password"
+                value={currentPassword}
+                onChange={(e) => {
+                  setCurrentPassword(e.target.value)
+                  if (passwordError) setPasswordError('')
+                }}
+                error={passwordError}
+                disabled={isDeleting}
+              />
+            ) : (
+              <p className="text-caption text-[var(--color-text-secondary)]">
+                Signed in with Google — no password required. Typing <span className="font-semibold">DELETE</span> confirms permanent removal.
+              </p>
+            )}
+          </Modal.Body>
+
+          <Modal.Footer>
+            <Button type="button" variant="secondary" size="md" onClick={closeModal} disabled={isDeleting}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="danger" size="md" loading={isDeleting} disabled={!canSubmit}>
+              Permanently delete account
+            </Button>
+          </Modal.Footer>
+        </form>
+      </Modal>
     </Section>
   )
 }
