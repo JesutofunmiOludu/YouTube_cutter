@@ -10,6 +10,7 @@ import { Avatar }                from '@/components/ui/Avatar'
 import { Tooltip }               from '@components/ui/Tooltip'
 import { useClientPathname }     from '@/hooks/useClientPathname'
 import { useSubscription }       from '@/hooks/useSubscription'
+import { getSidebarProfileDisplay } from '../../utils/logout'
 import type { User }             from '@/types'
 
 // ── Logo / Collapse toggle ────────────────────────────────
@@ -166,8 +167,7 @@ export interface SidebarProps {
 // ── Component ────────────────────────────────────────────
 
 export function Sidebar({ user, collapsed = false, onToggle, onSignOut }: SidebarProps) {
-  const fullName  = user ? `${user.first_name ?? ''} ${user.last_name ?? ''}`.trim() : 'Alex Rivers'
-  const avatarUrl = user?.avatar_url || 'https://i.pravatar.cc/150?u=alex'
+  const { displayName, avatarName, avatarUrl } = getSidebarProfileDisplay(user)
   const { isPremium } = useSubscription()
   const role = isPremium ? 'Premium' : 'Free plan'
 
@@ -233,7 +233,7 @@ export function Sidebar({ user, collapsed = false, onToggle, onSignOut }: Sideba
       {/* User footer */}
       <div className="shrink-0 p-4">
         {collapsed ? (
-          <Tooltip content={fullName} placement="right">
+          <Tooltip content={displayName} placement="right">
             <Link
               href="/settings"
               className={cn(
@@ -243,31 +243,42 @@ export function Sidebar({ user, collapsed = false, onToggle, onSignOut }: Sideba
               )}
               aria-label="Go to settings"
             >
-              <Avatar src={avatarUrl} name={fullName} size="sm" />
+              <Avatar src={avatarUrl} name={avatarName} size="sm" />
             </Link>
           </Tooltip>
         ) : (
-          <div className="flex items-center gap-3 px-3 py-2.5 rounded-lg bg-slate-50 border border-slate-100 hover:bg-slate-100 transition-colors duration-fast cursor-pointer">
-            <Avatar src={avatarUrl} name={fullName} size="sm" className="shrink-0" />
-            <div className="flex-1 min-w-0">
-              <p className="text-body-sm font-medium text-[var(--color-text-primary)] truncate">
-                {fullName}
-              </p>
-              <p className="text-caption text-[var(--color-text-tertiary)] truncate flex items-center gap-1">
-                {isPremium && (
-                  <Crown className="w-2.5 h-2.5 text-amber-500 shrink-0" aria-hidden="true" />
-                )}
-                {role}
-              </p>
-            </div>
+          <div className="flex items-center gap-2 p-1.5 rounded-lg bg-slate-50 border border-slate-100">
+            <Link
+              href="/settings"
+              className={cn(
+                'flex items-center gap-2.5 flex-1 min-w-0 px-1.5 py-1 rounded-md',
+                'hover:bg-slate-100 transition-colors duration-fast',
+                'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-200',
+              )}
+              aria-label="Go to settings"
+            >
+              <Avatar src={avatarUrl} name={avatarName} size="sm" className="shrink-0" />
+              <div className="flex-1 min-w-0">
+                <p className="text-body-sm font-medium text-[var(--color-text-primary)] truncate">
+                  {displayName}
+                </p>
+                <p className="text-caption text-[var(--color-text-tertiary)] truncate flex items-center gap-1">
+                  {isPremium && (
+                    <Crown className="w-2.5 h-2.5 text-amber-500 shrink-0" aria-hidden="true" />
+                  )}
+                  {role}
+                </p>
+              </div>
+            </Link>
             {onSignOut && (
               <Tooltip content="Sign out" placement="top">
                 <button
+                  type="button"
                   onClick={onSignOut}
                   aria-label="Sign out"
                   className={cn(
                     'shrink-0 w-7 h-7 rounded flex items-center justify-center',
-                    'text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)]',
+                    'text-[var(--color-text-tertiary)] hover:text-danger-700 hover:bg-danger-50',
                     'transition-colors duration-fast focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-200',
                   )}
                 >

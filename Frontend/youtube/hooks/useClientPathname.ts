@@ -56,3 +56,10 @@ export function useClientPathname(): string {
 export function clientNavigate(href: string): void {
   import('next/router').then(({ default: Router }) => Router.push(href))
 }
+
+/**
+ * Replace current history entry without calling useRouter() at render time.
+ */
+export function clientReplace(href: string): void {
+  import('next/router').then(({ default: Router }) => Router.replace(href))
+}

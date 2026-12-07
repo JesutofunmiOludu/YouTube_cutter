@@ -80,8 +80,9 @@ function UserMenu({ user, onSignOut }: { user?: UserType | null; onSignOut?: () 
           {onSignOut && (
             <div className="border-t border-[var(--color-border-tertiary)] py-1">
               <button
+                type="button"
                 role="menuitem"
-                onClick={() => { onSignOut(); clientNavigate('/login'); setOpen(false) }}
+                onClick={() => { setOpen(false); onSignOut() }}
                 className="w-full flex items-center gap-2.5 px-3 py-2 text-body-sm text-danger-800 hover:bg-danger-50 transition-colors"
               >
                 <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />

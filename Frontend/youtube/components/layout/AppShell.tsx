@@ -8,8 +8,12 @@
 // module graph, breaking RouterContext for all child hooks.
 // ============================================================
 
-import { useState, useEffect }  from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { useQueryClient }       from '@tanstack/react-query'
 import { useAuthStore }         from '@/store/auth.store'
+import { apiClient }            from '@/utils/apiClient'
+import { clientReplace }        from '@/hooks/useClientPathname'
+import { performLogout }        from '../../utils/logout'
 import { Sidebar }              from './Sidebar'
 import { Topbar }               from './Topbar'
 import { MobileNav }            from './MobileNav'
@@ -17,7 +21,26 @@ import { cn }                   from '@/utils/cn'
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { user, clearAuth }        = useAuthStore()
+  const queryClient                = useQueryClient()
   const [collapsed, setCollapsed]  = useState(false)
+  const signingOutRef              = useRef(false)
+
+  const handleSignOut = useCallback(async () => {
+    if (signingOutRef.current) return
+    signingOutRef.current = true
+    try {
+      const refreshToken = useAuthStore.getState().refreshToken
+      await performLogout({
+        refreshToken,
+        revokeRefresh:   (token) => apiClient.post('/auth/logout/', { refresh: token }, { timeout: 3000 }),
+        clearAuth,
+        clearQueryCache: () => queryClient.clear(),
+        navigate:        clientReplace,
+      })
+    } finally {
+      signingOutRef.current = false
+    }
+  }, [clearAuth, queryClient])
 
   // Auto-collapse on tablet
   useEffect(() => {
@@ -35,13 +58,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         user={user}
         collapsed={collapsed}
         onToggle={() => setCollapsed((v) => !v)}
-        onSignOut={clearAuth}
+        onSignOut={handleSignOut}
       />
 
 
       {/* Main column */}
       <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
-        <Topbar user={user} onSignOut={clearAuth} />
+        <Topbar user={user} onSignOut={handleSignOut} />
 
         <main
           id="main-content"
