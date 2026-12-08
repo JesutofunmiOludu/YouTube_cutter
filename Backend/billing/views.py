@@ -277,6 +277,7 @@ class CheckoutView(APIView):
             'provider': routing.provider,
             'currency': routing.currency,
             'amount': str(expected_amount),
+            'simulated': bool(checkout.get('simulated')),
         })
 
 

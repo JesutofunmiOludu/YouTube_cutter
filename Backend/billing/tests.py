@@ -1680,8 +1680,23 @@ class BillingEndpointsTests(TestCase):
         self.assertEqual(Decimal(str(resp_spoof.data['amount'])), Decimal('12.00'))
         self.assertTrue(resp_spoof.data['reference'].startswith('cm_'))
         self.assertIn('provider=stripe', resp_spoof.data['checkout_url'])
+        self.assertIs(resp_spoof.data['simulated'], True)
 
-        # 5. DEBUG=False with missing Stripe key returns 503
+        # 5. Live gateway returns simulated=False and provider URL
+        mock_live_resp = Mock(
+            status_code=200,
+            json=lambda: {'id': 'cs_live_1', 'url': 'https://checkout.stripe.com/c/pay/cs_live_1'},
+        )
+        with (
+            override_settings(DEBUG=False, BILLING_ALLOW_SIMULATED_CHECKOUT=False, STRIPE_SECRET_KEY='sk_test_stripe'),
+            patch('billing.gateways.requests.post', return_value=mock_live_resp),
+        ):
+            resp_live = self.client.post(url, {'billing_cycle': 'monthly'}, format='json')
+            self.assertEqual(resp_live.status_code, 200)
+            self.assertIs(resp_live.data['simulated'], False)
+            self.assertEqual(resp_live.data['checkout_url'], 'https://checkout.stripe.com/c/pay/cs_live_1')
+
+        # 6. DEBUG=False with missing Stripe key returns 503
         with override_settings(DEBUG=False, STRIPE_SECRET_KEY=''):
             resp_503 = self.client.post(url, {'billing_cycle': 'monthly'}, format='json')
             self.assertEqual(resp_503.status_code, 503)
