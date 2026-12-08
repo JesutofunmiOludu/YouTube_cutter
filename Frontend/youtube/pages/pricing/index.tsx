@@ -5,8 +5,10 @@ import {
   ArrowRight,
   Calendar,
   Check,
+  CreditCard,
   Crown,
   Globe,
+  Lock,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -16,13 +18,25 @@ import { cn } from '@/utils/cn'
 import { apiClient, getApiErrorMessage } from '@/utils/apiClient'
 import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
-import { ConfirmModal } from '@/components/ui/Modal'
+import { Input } from '@/components/ui/Input'
+import { ConfirmModal, Modal } from '@/components/ui/Modal'
 import { Skeleton } from '@/components/ui/SkeletonCard'
 import { Spinner } from '@/components/ui/Spinner'
 import { useToast } from '@/components/ui/Toast'
 import { useAuthStore } from '@/store/auth.store'
 import { AppShell } from '@/components/layout/AppShell'
 import { POST_VERIFY_REDIRECT_KEY } from '@/pages/auth/login'
+import {
+  SIMULATED_METHOD_LABELS,
+  createEmptySimulatedForm,
+  formatCardNumberInput,
+  formatExpiryInput,
+  getSimulatedMethodsForProvider,
+  getSimulatedTestPreset,
+  validateSimulatedCheckoutForm,
+  type SimulatedFormValues,
+  type SimulatedMethod,
+} from '../../utils/simulatedCheckout'
 import type {
   BillingContextResponse,
   BillingCycle,
@@ -374,10 +388,15 @@ function MatchedCheckoutCard({
     ? 'Auto-renews · Cancel anytime'
     : `${billing === 'yearly' ? '365-day' : '30-day'} pass · Supports Cards, Bank Transfer & Mobile Money · No auto-renewal`
   const buttonLabel = isUpgrading
-    ? 'Redirecting to checkout…'
+    ? 'Starting checkout…'
     : hasContext
-      ? `Upgrade with ${providerName}`
+      ? `Continue to ${providerName} checkout`
       : 'Proceed to checkout'
+  const nextStepHint = simulatedMode
+    ? `Dev simulation: opens a local test payment form instead of redirecting to live ${providerName}.`
+    : isRecurring
+      ? `You'll enter your card or payment details on ${providerName}'s secure page next.`
+      : `You'll enter your card, bank transfer, or mobile money details on ${providerName}'s secure page next.`
 
   return (
     <section
@@ -449,9 +468,313 @@ function MatchedCheckoutCard({
       </Button>
 
       <p className="text-caption text-[var(--color-text-tertiary)] text-center">
-        Secured by {providerName} · 256-bit encryption
+        {nextStepHint}
       </p>
     </section>
+  )
+}
+
+// ── Dev Simulation Checkout Modal ─────────────────────────
+
+interface PendingSimulatedCheckout {
+  checkoutUrl:  string
+  reference:    string
+  provider:     PaymentProvider
+  currency:     'USD' | 'NGN'
+  amount:       number
+  billingCycle: BillingCycle
+}
+
+function SimulatedCheckoutModal({
+  checkout,
+  onClose,
+}: {
+  checkout: PendingSimulatedCheckout | null
+  onClose:  () => void
+}) {
+  const [method, setMethod] = useState<SimulatedMethod>('card')
+  const [values, setValues] = useState<SimulatedFormValues>(() => createEmptySimulatedForm())
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const [declineMessage, setDeclineMessage] = useState<string | null>(null)
+  const [isCompleting, setIsCompleting] = useState(false)
+
+  useEffect(() => {
+    if (!checkout) return
+    const methods = getSimulatedMethodsForProvider(checkout.provider)
+    setMethod(methods[0] ?? 'card')
+    setValues(createEmptySimulatedForm())
+    setErrors({})
+    setDeclineMessage(null)
+    setIsCompleting(false)
+  }, [checkout])
+
+  const methods = checkout ? getSimulatedMethodsForProvider(checkout.provider) : ['card' as const]
+  const providerLabel = checkout ? (PROVIDER_LABELS[checkout.provider] ?? checkout.provider) : ''
+  const formattedAmount = checkout ? formatPrice(checkout.amount, checkout.currency) : ''
+
+  const updateField = <K extends keyof SimulatedFormValues>(key: K, value: SimulatedFormValues[K]) => {
+    setValues((prev) => ({ ...prev, [key]: value }))
+    setErrors((prev) => {
+      if (!(key in prev)) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+    if (declineMessage) setDeclineMessage(null)
+  }
+
+  const handleMethodChange = (nextMethod: SimulatedMethod) => {
+    setMethod(nextMethod)
+    setErrors({})
+    setDeclineMessage(null)
+  }
+
+  const handleFillTestDetails = () => {
+    if (!checkout) return
+    setValues(getSimulatedTestPreset(checkout.provider, method))
+    setErrors({})
+    setDeclineMessage(null)
+  }
+
+  const handleSimulateDecline = () => {
+    if (isCompleting) return
+    setErrors({})
+    setDeclineMessage('Your payment was declined (simulated dev test). Check details or cancel.')
+  }
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!checkout || isCompleting) return
+
+    const validationErrors = validateSimulatedCheckoutForm(method, values)
+    if (Object.keys(validationErrors).length > 0) {
+      setErrors(validationErrors)
+      setDeclineMessage(null)
+      return
+    }
+
+    setIsCompleting(true)
+    window.location.assign(checkout.checkoutUrl)
+  }
+
+  return (
+    <Modal
+      open={Boolean(checkout)}
+      onClose={() => { if (!isCompleting) onClose() }}
+      size="md"
+      preventBackdropClose={isCompleting}
+    >
+      <Modal.Header showClose={!isCompleting}>
+        <div className="flex items-center gap-2 mb-1">
+          <Badge variant="warning" size="sm" dot>
+            Dev simulation
+          </Badge>
+          <Badge variant="primary" size="sm">
+            {providerLabel}
+          </Badge>
+        </div>
+        <h3 className="text-heading-md text-[var(--color-text-primary)]">
+          {providerLabel} Checkout
+        </h3>
+        <p className="text-body-sm text-[var(--color-text-secondary)] tabular-nums mt-0.5">
+          {formattedAmount} · {checkout?.billingCycle === 'yearly' ? 'Yearly plan' : 'Monthly plan'} · Ref{' '}
+          <span className="font-mono text-caption">{checkout?.reference}</span>
+        </p>
+      </Modal.Header>
+
+      <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0">
+        <Modal.Body className="flex flex-col gap-4">
+          <div className="rounded-lg border border-warning-200 bg-warning-50 px-3 py-2.5 flex items-center justify-between gap-3">
+            <p className="text-caption text-warning-900">
+              Dev test mode only — card inputs stay in your browser and are never sent to our server.
+            </p>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={handleFillTestDetails}
+              disabled={isCompleting}
+              className="shrink-0"
+            >
+              Fill test details
+            </Button>
+          </div>
+
+          {methods.length > 1 && (
+            <div className="grid grid-cols-2 gap-2" role="tablist" aria-label="Payment method">
+              {methods.map((item) => {
+                const active = method === item
+                return (
+                  <button
+                    key={item}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    disabled={isCompleting}
+                    onClick={() => handleMethodChange(item)}
+                    className={cn(
+                      'px-3 py-2 rounded-lg border text-body-sm font-medium transition-colors',
+                      active
+                        ? 'border-primary-600 bg-primary-50 text-primary-900'
+                        : 'border-[var(--color-border-secondary)] bg-[var(--color-bg-primary)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]',
+                    )}
+                  >
+                    {SIMULATED_METHOD_LABELS[item]}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {declineMessage && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-danger-200 bg-danger-50 p-3 text-body-sm text-danger-800"
+            >
+              <AlertCircle className="w-4 h-4 text-danger-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{declineMessage}</span>
+            </div>
+          )}
+
+          {method === 'card' && (
+            <div className="flex flex-col gap-3">
+              <Input
+                label="Cardholder name"
+                placeholder="Jane Doe"
+                autoComplete="off"
+                value={values.cardholderName}
+                error={errors.cardholderName}
+                disabled={isCompleting}
+                onChange={(e) => updateField('cardholderName', e.target.value)}
+              />
+              <Input
+                label="Card number"
+                placeholder="4242 4242 4242 4242"
+                inputMode="numeric"
+                autoComplete="off"
+                maxLength={19}
+                leftIcon={<CreditCard className="w-4 h-4" />}
+                value={values.cardNumber}
+                error={errors.cardNumber}
+                disabled={isCompleting}
+                onChange={(e) => updateField('cardNumber', formatCardNumberInput(e.target.value))}
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <Input
+                  label="Expiry (MM/YY)"
+                  placeholder="12/28"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  maxLength={5}
+                  value={values.expiry}
+                  error={errors.expiry}
+                  disabled={isCompleting}
+                  onChange={(e) => updateField('expiry', formatExpiryInput(e.target.value))}
+                />
+                <Input
+                  label="CVC"
+                  placeholder="424"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  maxLength={4}
+                  leftIcon={<Lock className="w-3.5 h-3.5" />}
+                  value={values.cvc}
+                  error={errors.cvc}
+                  disabled={isCompleting}
+                  onChange={(e) => updateField('cvc', e.target.value.replace(/\D/g, '').slice(0, 4))}
+                />
+              </div>
+            </div>
+          )}
+
+          {method === 'bank_transfer' && (
+            <div className="rounded-lg border border-[var(--color-border-tertiary)] bg-[var(--color-bg-secondary)] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between text-body-sm">
+                <span className="text-[var(--color-text-secondary)]">Test bank</span>
+                <span className="font-medium text-[var(--color-text-primary)]">Paystack Titan (Dev)</span>
+              </div>
+              <div className="flex items-center justify-between text-body-sm">
+                <span className="text-[var(--color-text-secondary)]">Account number</span>
+                <span className="font-mono font-medium text-[var(--color-text-primary)]">0000 123 456</span>
+              </div>
+              <div className="flex items-center justify-between text-body-sm">
+                <span className="text-[var(--color-text-secondary)]">Exact amount</span>
+                <span className="font-medium tabular-nums text-[var(--color-text-primary)]">{formattedAmount}</span>
+              </div>
+              <label className="flex items-start gap-2.5 pt-2 border-t border-[var(--color-border-tertiary)] text-body-sm text-[var(--color-text-primary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={values.transferConfirmed}
+                  disabled={isCompleting}
+                  onChange={(e) => updateField('transferConfirmed', e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>Simulate completed bank transfer for this pass</span>
+              </label>
+              {errors.transferConfirmed && (
+                <p className="text-caption text-danger-800">{errors.transferConfirmed}</p>
+              )}
+            </div>
+          )}
+
+          {method === 'mobile_money' && (
+            <div className="flex flex-col gap-3">
+              <Input
+                label="Mobile money network"
+                placeholder="M-Pesa / MTN MoMo / Airtel"
+                autoComplete="off"
+                value={values.mobileNetwork}
+                error={errors.mobileNetwork}
+                disabled={isCompleting}
+                onChange={(e) => updateField('mobileNetwork', e.target.value)}
+              />
+              <Input
+                label="Mobile money phone number"
+                placeholder="+254712345678"
+                inputMode="tel"
+                autoComplete="off"
+                value={values.mobilePhone}
+                error={errors.mobilePhone}
+                disabled={isCompleting}
+                onChange={(e) => updateField('mobilePhone', e.target.value)}
+              />
+            </div>
+          )}
+        </Modal.Body>
+
+        <Modal.Footer className="justify-between">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={handleSimulateDecline}
+            disabled={isCompleting}
+          >
+            Simulate decline
+          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="md"
+              onClick={onClose}
+              disabled={isCompleting}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              size="md"
+              loading={isCompleting}
+              leftIcon={<ShieldCheck className="w-4 h-4" />}
+            >
+              Pay {formattedAmount}
+            </Button>
+          </div>
+        </Modal.Footer>
+      </form>
+    </Modal>
   )
 }
 
@@ -841,13 +1164,20 @@ function PremiumSubscriptionView({
                     onClick={() => onExtendPass(extendCycle)}
                   >
                     {isUpgrading
-                      ? 'Redirecting to checkout…'
+                      ? 'Starting checkout…'
                       : !hasContext
                         ? 'Renew / Extend pass'
                         : isCrossProvider
                           ? `Continue with ${pricing.providerName} (${formatPrice(extendAmount, pricing.currency)})`
                           : `Renew / Extend pass (${formatPrice(extendAmount, pricing.currency)})`}
                   </Button>
+                  {hasContext && (
+                    <p className="text-caption text-[var(--color-text-tertiary)] text-center">
+                      {pricing.simulatedMode
+                        ? `Dev simulation: opens a local test payment form instead of redirecting to live ${pricing.providerName}.`
+                        : `You'll enter your card or local payment details on ${pricing.providerName}'s secure checkout page next.`}
+                    </p>
+                  )}
                 </>
               )}
             </section>
@@ -888,6 +1218,8 @@ export default function PricingPage() {
 
   const [isUpgrading, setIsUpgrading] = useState(false)
   const [isVerifyingPayment, setIsVerifyingPayment] = useState(false)
+  const [pendingSimulatedCheckout, setPendingSimulatedCheckout] =
+    useState<PendingSimulatedCheckout | null>(null)
   const [showCancelModal, setShowCancelModal] = useState(false)
   const [isCancellingSub, setIsCancellingSub] = useState(false)
 
@@ -1127,6 +1459,7 @@ export default function PricingPage() {
         provider:     PaymentProvider
         currency:     'USD' | 'NGN'
         amount:       string
+        simulated?:   boolean
       }>(
         '/billing/checkout/',
         { billing_cycle: cycle },
@@ -1136,6 +1469,24 @@ export default function PricingPage() {
       const checkoutUrl = res.data?.checkout_url
       if (!checkoutUrl) {
         throw new Error('Checkout URL missing from server response.')
+      }
+
+      if (res.data?.simulated) {
+        const parsedAmount = Number(res.data.amount)
+        setPendingSimulatedCheckout({
+          checkoutUrl,
+          reference:    res.data.reference,
+          provider:     res.data.provider,
+          currency:     res.data.currency,
+          amount:       Number.isFinite(parsedAmount)
+            ? parsedAmount
+            : cycle === 'yearly'
+              ? pricing.yearlyAmount
+              : pricing.monthlyAmount,
+          billingCycle: cycle,
+        })
+        setIsUpgrading(false)
+        return
       }
 
       toast.success('Redirecting to checkout…')
@@ -1193,25 +1544,31 @@ export default function PricingPage() {
 
   if (isPremium) {
     return (
-      <PremiumSubscriptionView
-        user={user}
-        subscription={subscription}
-        subLoading={subLoading}
-        subError={subError}
-        pricing={pricing}
-        contextLoading={contextLoading}
-        contextError={contextError}
-        hasContext={Boolean(billingContext)}
-        onRetryContext={() => { void fetchBillingContext() }}
-        isUpgrading={isUpgrading}
-        isCancellingSub={isCancellingSub}
-        showCancelModal={showCancelModal}
-        onRetrySub={() => { void fetchSubscription() }}
-        onExtendPass={(cycle) => { void handleCheckout(cycle) }}
-        onOpenCancelModal={() => setShowCancelModal(true)}
-        onCloseCancelModal={() => setShowCancelModal(false)}
-        onConfirmCancel={() => { void handleConfirmCancel() }}
-      />
+      <>
+        <PremiumSubscriptionView
+          user={user}
+          subscription={subscription}
+          subLoading={subLoading}
+          subError={subError}
+          pricing={pricing}
+          contextLoading={contextLoading}
+          contextError={contextError}
+          hasContext={Boolean(billingContext)}
+          onRetryContext={() => { void fetchBillingContext() }}
+          isUpgrading={isUpgrading}
+          isCancellingSub={isCancellingSub}
+          showCancelModal={showCancelModal}
+          onRetrySub={() => { void fetchSubscription() }}
+          onExtendPass={(cycle) => { void handleCheckout(cycle) }}
+          onOpenCancelModal={() => setShowCancelModal(true)}
+          onCloseCancelModal={() => setShowCancelModal(false)}
+          onConfirmCancel={() => { void handleConfirmCancel() }}
+        />
+        <SimulatedCheckoutModal
+          checkout={pendingSimulatedCheckout}
+          onClose={() => setPendingSimulatedCheckout(null)}
+        />
+      </>
     )
   }
 
@@ -1384,6 +1741,11 @@ export default function PricingPage() {
           ))}
         </div>
       </div>
+
+      <SimulatedCheckoutModal
+        checkout={pendingSimulatedCheckout}
+        onClose={() => setPendingSimulatedCheckout(null)}
+      />
     </div>
   )
 }
