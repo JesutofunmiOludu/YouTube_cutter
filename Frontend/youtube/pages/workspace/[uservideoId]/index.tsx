@@ -39,6 +39,12 @@ import {
   Volume2,
   VolumeX,
   Maximize2,
+  Minimize2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  GripVertical,
   MessageSquare,
   Globe,
   FileText,
@@ -597,6 +603,9 @@ function CutClipsPanel({
   onSeek,
   onPreview,
   isExportingBundle = false,
+  isExpanded = false,
+  onToggleExpand,
+  onCollapse,
 }: {
   cuts:          VideoCut[]
   userVideoId:   string
@@ -605,6 +614,9 @@ function CutClipsPanel({
   onSeek:        (s: number) => void
   onPreview:     () => void
   isExportingBundle?: boolean
+  isExpanded?:        boolean
+  onToggleExpand?:    () => void
+  onCollapse?:        () => void
 }) {
   const { canUse } = useSubscription()
   const canBatchDownload = canUse('batch_download')
@@ -673,6 +685,26 @@ function CutClipsPanel({
           >
             <PlayCircle className="w-4 h-4" />
           </button>
+          {onToggleExpand && (
+            <button
+              onClick={onToggleExpand}
+              title={isExpanded ? 'Restore default panel width' : 'Widen panel'}
+              aria-label={isExpanded ? 'Restore default panel width' : 'Widen panel'}
+              className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-secondary)] transition-colors"
+            >
+              {isExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            </button>
+          )}
+          {onCollapse && (
+            <button
+              onClick={onCollapse}
+              title="Hide Approved Clips panel"
+              aria-label="Hide Approved Clips panel"
+              className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-secondary)] transition-colors"
+            >
+              <PanelRightClose className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -1291,6 +1323,9 @@ function LeftPanel({
   onSearch,
   onCancelSearch,
   monthlyResearchCount,
+  isExpanded = false,
+  onToggleExpand,
+  onCollapse,
 }: {
   activeTab:   LeftTab
   onTabChange: (t: LeftTab) => void
@@ -1313,6 +1348,9 @@ function LeftPanel({
   onCancelSearch?: () => void
   /** Monthly deep-research usage count for this user. */
   monthlyResearchCount: number
+  isExpanded?: boolean
+  onToggleExpand?: () => void
+  onCollapse?: () => void
 }) {
   // ── Add Video modal state ────────────────────────────────
   const { toast } = useToast()
@@ -1420,24 +1458,50 @@ function LeftPanel({
 
       <div className="flex flex-col h-full">
         {/* Tab bar (desktop only — mobile uses the top Workspace switcher) */}
-        <div className="hidden md:flex border-b border-[var(--color-border-tertiary)] shrink-0" role="tablist">
-          {TABS.map((t) => (
-            <button
-              key={t.id}
-              role="tab"
-              aria-selected={activeTab === t.id}
-              onClick={() => onTabChange(t.id)}
-              className={cn(
-                'flex-1 min-w-0 px-2 py-2.5 flex items-center justify-center gap-1.5 text-[11px] font-semibold border-b-2 transition-colors focus-visible:outline-none uppercase tracking-wide',
-                activeTab === t.id
-                  ? 'border-primary-600 text-primary-600'
-                  : 'border-transparent text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]',
+        <div className="hidden md:flex items-center border-b border-[var(--color-border-tertiary)] shrink-0" role="tablist">
+          <div className="flex flex-1 min-w-0">
+            {TABS.map((t) => (
+              <button
+                key={t.id}
+                role="tab"
+                aria-selected={activeTab === t.id}
+                onClick={() => onTabChange(t.id)}
+                className={cn(
+                  'flex-1 min-w-0 px-2 py-2.5 flex items-center justify-center gap-1.5 text-[11px] font-semibold border-b-2 transition-colors focus-visible:outline-none uppercase tracking-wide',
+                  activeTab === t.id
+                    ? 'border-primary-600 text-primary-600'
+                    : 'border-transparent text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]',
+                )}
+              >
+                {t.icon}
+                <span className="truncate">{t.label}</span>
+              </button>
+            ))}
+          </div>
+          {(onToggleExpand || onCollapse) && (
+            <div className="flex items-center gap-0.5 px-1.5 border-l border-[var(--color-border-tertiary)] shrink-0">
+              {onToggleExpand && (
+                <button
+                  onClick={onToggleExpand}
+                  title={isExpanded ? 'Restore default sidebar width' : 'Widen sidebar for reading'}
+                  aria-label={isExpanded ? 'Restore default sidebar width' : 'Widen sidebar for reading'}
+                  className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-secondary)] transition-colors"
+                >
+                  {isExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                </button>
               )}
-            >
-              {t.icon}
-              <span className="truncate">{t.label}</span>
-            </button>
-          ))}
+              {onCollapse && (
+                <button
+                  onClick={onCollapse}
+                  title="Collapse left sidebar"
+                  aria-label="Collapse left sidebar"
+                  className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-secondary)] transition-colors"
+                >
+                  <PanelLeftClose className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Tab content ── fills all remaining height */}
@@ -1790,12 +1854,14 @@ function ResizeHandle({
   onDragEnd,
   onDoubleClick,
   collapsed = false,
+  side = 'left',
 }: {
   onDrag:        (deltaX: number) => void
   onDragStart?:  () => void
   onDragEnd?:    () => void
   onDoubleClick: () => void
   collapsed?:    boolean
+  side?:         'left' | 'right'
 }) {
   const dragging  = useRef(false)
   const lastX     = useRef(0)
@@ -1827,11 +1893,10 @@ function ResizeHandle({
   return (
     <div
       className={cn(
-        // Wide invisible hit zone — easy to grab
-        'group relative flex items-center justify-center shrink-0',
-        'cursor-col-resize select-none z-10',
-        // Wider hit area: 12px total (4px visible bar + 4px each side padding)
-        'w-3',
+        'group relative h-full w-px shrink-0 select-none z-20 cursor-col-resize',
+        active
+          ? 'bg-primary-500'
+          : 'bg-[var(--color-border-tertiary)] hover:bg-primary-400',
       )}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -1840,48 +1905,37 @@ function ResizeHandle({
       onDoubleClick={onDoubleClick}
       role="separator"
       aria-orientation="vertical"
-      aria-label="Drag to resize panel. Double-click to collapse."
-      title="Drag to resize · Double-click to collapse"
+      aria-label="Drag to resize panel. Double-click to toggle."
+      title={collapsed ? 'Double-click to expand' : 'Drag to resize · Double-click to collapse'}
     >
-      {/* Visible bar — thin at rest, highlighted on hover/drag */}
+      {/* Full-height 12px invisible hit zone straddling the 1px seam */}
+      <div className="absolute inset-y-0 -left-1.5 -right-1.5" />
+
+      {/* Active/hover full-height highlight line */}
       <div
         className={cn(
-          'absolute inset-y-0 w-[3px] rounded-full transition-all duration-150',
+          'pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 transition-all duration-150',
           active
-            ? 'bg-primary-500 w-[4px] shadow-[0_0_8px_2px_rgba(99,102,241,0.35)]'
-            : 'bg-[var(--color-border-secondary)] group-hover:bg-primary-400 group-hover:w-[4px]',
+            ? 'w-[3px] bg-primary-500 shadow-[0_0_8px_1px_rgba(99,102,241,0.35)]'
+            : 'w-px bg-transparent group-hover:w-[2px] group-hover:bg-primary-400',
         )}
       />
 
-      {/* Grip icon — appears on hover */}
+      {/* Vertically centered pill handle */}
       <div
         className={cn(
-          'relative z-10 flex flex-col items-center gap-[3px] transition-opacity duration-150',
-          active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+          'pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2',
+          'flex items-center justify-center w-3.5 h-8 rounded-full border shadow-2xs transition-all duration-150',
+          active
+            ? 'bg-primary-600 border-primary-600 text-white scale-105 opacity-100'
+            : collapsed
+              ? 'bg-[var(--color-bg-primary)] border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] opacity-90 group-hover:border-primary-400 group-hover:text-primary-600'
+              : 'bg-[var(--color-bg-primary)] border-[var(--color-border-secondary)] text-[var(--color-text-tertiary)] opacity-0 group-hover:opacity-100 group-hover:border-primary-400 group-hover:text-primary-600',
+          side === 'left' && collapsed && 'translate-x-0.5',
+          side === 'right' && collapsed && '-translate-x-3.5',
         )}
       >
-        {/* Three horizontal grip dots */}
-        {[0, 1, 2].map((i) => (
-          <span
-            key={i}
-            className={cn(
-              'block w-[3px] h-[3px] rounded-full',
-              active ? 'bg-primary-500' : 'bg-[var(--color-text-tertiary)] group-hover:bg-primary-500',
-            )}
-          />
-        ))}
-      </div>
-
-      {/* Tooltip that appears above the handle on hover */}
-      <div
-        className={cn(
-          'pointer-events-none absolute bottom-[calc(50%+6px)] left-1/2 -translate-x-1/2',
-          'whitespace-nowrap bg-[var(--color-bg-inverse)] text-[var(--color-text-inverse)]',
-          'text-[10px] font-medium px-2 py-1 rounded shadow-md',
-          'opacity-0 group-hover:opacity-100 transition-opacity duration-150 delay-300',
-        )}
-      >
-        {collapsed ? 'Double-click to expand' : 'Drag to resize'}
+        <GripVertical className="w-3 h-3" />
       </div>
     </div>
   )
@@ -1895,14 +1949,16 @@ export default function WorkspacePage() {
   const { toast }   = useToast()
 
   // ── Panel widths (px) ─────────────────────────────────────
-  const LEFT_DEFAULT  = 360
-  const LEFT_MIN      = 260
-  const LEFT_MAX      = 800
+  const LEFT_DEFAULT   = 360
+  const LEFT_EXPANDED  = 600
+  const LEFT_MIN       = 260
+  const LEFT_MAX       = 800
   const LEFT_COLLAPSED = 0
 
-  const RIGHT_DEFAULT  = 240
-  const RIGHT_MIN      = 180
-  const RIGHT_MAX      = 800
+  const RIGHT_DEFAULT   = 260
+  const RIGHT_EXPANDED  = 420
+  const RIGHT_MIN       = 200
+  const RIGHT_MAX       = 800
   const RIGHT_COLLAPSED = 0
 
   const [leftWidth,      setLeftWidth]      = useState(LEFT_DEFAULT)
@@ -1914,11 +1970,21 @@ export default function WorkspacePage() {
   const [isRightDragging, setIsRightDragging] = useState(false)
 
   const handleLeftResize = useCallback((deltaX: number) => {
-    setLeftWidth((w) => Math.max(0, Math.min(LEFT_MAX, w + deltaX)))
+    setLeftWidth((w) => {
+      const base = w === 0 ? LEFT_MIN : w
+      const next = base + deltaX
+      if (next < LEFT_MIN / 2) return LEFT_COLLAPSED
+      return Math.max(LEFT_MIN, Math.min(LEFT_MAX, next))
+    })
   }, [])
 
   const handleRightResize = useCallback((deltaX: number) => {
-    setRightWidth((w) => Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, w - deltaX)))
+    setRightWidth((w) => {
+      const base = w === 0 ? RIGHT_MIN : w
+      const next = base - deltaX
+      if (next < RIGHT_MIN / 2) return RIGHT_COLLAPSED
+      return Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, next))
+    })
   }, [])
 
   const toggleLeftCollapse = useCallback(() => {
@@ -1930,6 +1996,10 @@ export default function WorkspacePage() {
     }
   }, [leftWidth, leftPrevWidth])
 
+  const toggleLeftExpand = useCallback(() => {
+    setLeftWidth((w) => (w >= LEFT_EXPANDED - 20 ? LEFT_DEFAULT : LEFT_EXPANDED))
+  }, [])
+
   const toggleRightCollapse = useCallback(() => {
     if (rightWidth > RIGHT_MIN / 2) {
       setRightPrevWidth(rightWidth)
@@ -1938,6 +2008,10 @@ export default function WorkspacePage() {
       setRightWidth(rightPrevWidth || RIGHT_DEFAULT)
     }
   }, [rightWidth, rightPrevWidth])
+
+  const toggleRightExpand = useCallback(() => {
+    setRightWidth((w) => (w >= RIGHT_EXPANDED - 20 ? RIGHT_DEFAULT : RIGHT_EXPANDED))
+  }, [])
 
   // Live states
   const [userVideo, setUserVideo] = useState<UserVideo | null>(null)
@@ -3002,12 +3076,16 @@ export default function WorkspacePage() {
             onSearch={handleSearch}
             onCancelSearch={handleCancelSearch}
             monthlyResearchCount={monthlyResearchCount}
+            isExpanded={leftWidth >= LEFT_EXPANDED - 20}
+            onToggleExpand={toggleLeftExpand}
+            onCollapse={toggleLeftCollapse}
           />
         </div>
 
         {/* ── LEFT RESIZE HANDLE ── */}
-        <div className="hidden md:block">
+        <div className="hidden md:flex h-full">
           <ResizeHandle
+            side="left"
             onDrag={handleLeftResize}
             onDragStart={() => setIsLeftDragging(true)}
             onDragEnd={() => setIsLeftDragging(false)}
@@ -3018,9 +3096,32 @@ export default function WorkspacePage() {
 
         {/* ── CENTER — Video + Cut Suggestions ── */}
         <div className={cn(
-          "flex flex-col flex-1 min-w-0 overflow-y-auto",
+          "relative flex flex-col flex-1 min-w-0 overflow-y-auto",
           mobileTab !== 'cuts' && 'hidden md:flex'
         )}>
+          {/* Floating reopen tabs when sidebars are collapsed */}
+          {leftWidth === 0 && (
+            <button
+              onClick={toggleLeftCollapse}
+              title="Open Transcripts, Chat & Research sidebar"
+              aria-label="Open left sidebar"
+              className="hidden md:flex items-center gap-1.5 absolute top-3 left-3 z-30 px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-primary)]/95 backdrop-blur-xs border border-[var(--color-border-secondary)] text-[var(--color-text-primary)] hover:border-primary-400 hover:text-primary-600 shadow-md text-xs font-medium transition-all"
+            >
+              <PanelLeftOpen className="w-3.5 h-3.5 text-primary-600" />
+              <span>Transcripts & AI</span>
+            </button>
+          )}
+          {rightWidth === 0 && (
+            <button
+              onClick={toggleRightCollapse}
+              title="Open Approved Clips sidebar"
+              aria-label="Open right sidebar"
+              className="hidden lg:flex items-center gap-1.5 absolute top-3 right-3 z-30 px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-primary)]/95 backdrop-blur-xs border border-[var(--color-border-secondary)] text-[var(--color-text-primary)] hover:border-primary-400 hover:text-primary-600 shadow-md text-xs font-medium transition-all"
+            >
+              <span>Approved ({cuts.filter(c => c.user_approved).length})</span>
+              <PanelRightOpen className="w-3.5 h-3.5 text-primary-600" />
+            </button>
+          )}
 
           {/* Video player */}
           <VideoPlayer
@@ -3163,8 +3264,9 @@ export default function WorkspacePage() {
         </div>
 
         {/* ── RIGHT RESIZE HANDLE ── */}
-        <div className="hidden lg:block">
+        <div className="hidden lg:flex h-full">
           <ResizeHandle
+            side="right"
             onDrag={handleRightResize}
             onDragStart={() => setIsRightDragging(true)}
             onDragEnd={() => setIsRightDragging(false)}
@@ -3188,6 +3290,9 @@ export default function WorkspacePage() {
             onDownloadAll={handleDownloadAll}
             onSeek={seekPlayer}
             isExportingBundle={isExportingBundle}
+            isExpanded={rightWidth >= RIGHT_EXPANDED - 20}
+            onToggleExpand={toggleRightExpand}
+            onCollapse={toggleRightCollapse}
             onPreview={() => {
               // Pause the main player before opening preview if ready
               const ref = (window as unknown as Record<string, unknown>)['__playerRef__'] as React.MutableRefObject<YTPlayer | null> | undefined
