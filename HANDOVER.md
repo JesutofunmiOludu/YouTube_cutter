@@ -1,301 +1,156 @@
-# Developer Handover Note — YouTube Cutter / VidMind AI
+# Developer Handover Note — ClipMide (YouTube Cutter / VidMind AI)
 
-**Date:** June 24, 2026  
-**Project:** YouTube Cutter — AI-powered video editing and research platform  
-**Repo:** `c:\Users\Laughter Oludu\Documents\GitHub\YouTube_cutter`
-
----
-
-## 1. Project Overview
-
-**VidMind AI** is a full-stack web application that allows users to:
-- Search and save YouTube videos
-- Generate AI-powered cut suggestions (chapter breaks)
-- Get full transcripts
-- Chat with Gemini AI about a video's content
-- Run deep research reports on a video topic
+**Last Updated:** December 10, 2026  
+**Project:** ClipMide — AI-powered YouTube video cutting, transcription, chat, and deep research platform  
+**Repo:** `c:\Users\Laughter Oludu\Documents\GitHub\YouTube_cutter`  
+**Current Branch:** `main` (`1019d1c`; 1 local commit ahead of `origin/main` `fd74824`. `feat/simulated-checkout` is fully merged and pushed via `main`)
 
 ---
 
-## 2. Tech Stack
+## 1. Tech Stack & Runtime
 
-| Layer       | Technology |
-|-------------|------------|
-| Frontend    | Next.js 16 (Pages Router), TypeScript, TailwindCSS v4 |
-| State       | Zustand (auth + UI stores) |
-| HTTP Client | Axios (with JWT auto-refresh interceptor) |
-| Backend     | Django 5, Django REST Framework (DRF) |
-| Auth        | Simple JWT (access = 60min, refresh = 7d) |
-| AI          | Google Gemini API (`gemini_service.py`) |
-| YouTube     | YouTube Data API v3 |
-| DB          | SQLite (dev) — swap to PostgreSQL for prod |
-| Runtime     | `uv` (Python package manager, like pipenv) |
-
----
-
-## 3. Directory Structure
-
-```
-YouTube_cutter/
-├── Backend/                    # Django project
-│   ├── myproject/              # Core Django settings & URLs
-│   │   ├── settings.py
-│   │   └── urls.py
-│   ├── Users/                  # Custom user model + JWT auth
-│   ├── videos/                 # UserVideo, VideoCut, Transcription models/APIs
-│   ├── chat/                   # ChatSession, ChatMessage, ResearchSession + Gemini
-│   │   ├── gemini_service.py   # All Gemini AI logic (chat + research)
-│   │   ├── views.py            # Chat & research DRF views
-│   │   ├── urls.py             # /api/chat/ routes
-│   │   └── research_urls.py    # /api/research/ routes
-│   ├── billing/                # UsageSummary model + billing views
-│   ├── .env                    # Environment variables (see section 5)
-│   └── db.sqlite3              # Dev database
-│
-└── Frontend/youtube/           # Next.js app
-    ├── pages/                  # Next.js Pages Router
-    │   ├── login.tsx           # Login page (wired to /api/auth/login/)
-    │   ├── register.tsx        # Register page
-    │   ├── dashboard/          # Dashboard page
-    │   ├── search/             # YouTube search page
-    │   ├── library/            # Video library page
-    │   ├── workspace/
-    │   │   ├── new.tsx         # Setup/processing page -> redirects to workspace editor
-    │   │   └── [uservideoId]/
-    │   │       └── index.tsx   # Main workspace editor (video + cuts + chat + research)
-    │   ├── chat/[chatsessionId]/  # Dedicated chat page
-    │   └── research/[sessionId]/  # Dedicated research report page
-    ├── components/
-    │   ├── utils/apiClient.ts  # Axios instance with JWT auto-refresh
-    │   ├── video/VideoPlayer.tsx # YouTube IFrame API player component
-    │   ├── video/CutTimeline.tsx # Visual timeline of cut segments
-    │   ├── chat/ChatWindow.tsx  # Chat UI component
-    │   └── research/ResearchReport.tsx # Research report renderer
-    ├── store/
-    │   └── auth.store.ts       # Zustand auth store (token, refreshToken, user)
-    └── types/index.ts          # All shared TypeScript interfaces
-```
+| Layer | Technology |
+|-------|------------|
+| Frontend | Next.js 16 (Pages Router), React 19, TypeScript, TailwindCSS v4, TanStack React Query |
+| State | Zustand (`auth.store.ts` persisted to `localStorage` + `vidmind_access_token` cookie) |
+| HTTP Client | Axios (`Frontend/youtube/components/utils/apiClient.ts`) with JWT auto-refresh + 429 toast |
+| Backend | Django 5, Django REST Framework (DRF), `custom_exception_handler` error envelope |
+| Auth | Simple JWT (`access` = 60m, `refresh` = 7d, `token_blacklist`) + Google OAuth + HMAC email verification |
+| AI / Video | Google Gemini API (`Backend/chat/gemini_service.py`), YouTube Data API v3 |
+| Billing | Geo-routed `Paystack` (NG/NGN), `Flutterwave` (Africa/USD), `Stripe` (Global/USD) + `DEBUG` checkout simulator |
+| DB | PostgreSQL 18 locally (database `Clipmide`, configured via `DATABASE_URL`); falls back to SQLite (`Backend/db.sqlite3`) when `DATABASE_URL` is unset |
+| Tooling | `uv` (Python), `npm` / `node --experimental-strip-types --test` (Frontend unit tests) |
 
 ---
 
-## 4. Running the Project
+## 2. Running Locally
 
 ### Backend
 ```powershell
 cd c:\Users\Laughter Oludu\Documents\GitHub\YouTube_cutter\Backend
+uv run python manage.py migrate
 uv run python manage.py runserver 8000
 ```
-Backend runs at: `http://localhost:8000`
+- API root: `http://localhost:8000`
+- Requires PostgreSQL running first (local Windows service `postgresql-x64-18`, port `5432`; versions 13/14/16 also run on 5433/5434/5435).
+- Local emails (`EMAIL_BACKEND = console.EmailBackend`) print verification URLs directly to the Django terminal.
 
 ### Frontend
 ```powershell
 cd c:\Users\Laughter Oludu\Documents\GitHub\YouTube_cutter\Frontend\youtube
 npm run dev
 ```
-Frontend runs at: `http://localhost:3000`
-(Tries port 3001 if 3000 is occupied — see CORS issue in Section 8.)
+- App root: `http://localhost:3000` (`dev.mjs` normalizes Windows NTFS path casing before spawning Next.js).
+- If you see old UI behavior after pulling/switching branches, restart `npm run dev` cleanly so Next.js doesn't serve stale chunks.
 
-### TypeScript check (should exit 0)
+### Test & Typecheck Commands
 ```powershell
+# Backend (from Backend/)
+uv run python manage.py check
+uv run python manage.py test
+
+# Frontend (from Frontend/youtube/)
 npx tsc --noEmit
+node --experimental-strip-types --test utils/__tests__/simulatedCheckout.test.mjs utils/__tests__/logout.test.mjs utils/__tests__/accountDeletion.test.mjs utils/__tests__/authErrors.test.mjs utils/__tests__/redirect.test.mjs utils/__tests__/videoType.test.mjs utils/__tests__/researchExport.test.mjs
 ```
 
 ---
 
-## 5. Environment Variables
+## 3. Environment Variables
 
 ### Backend — `Backend/.env`
-```env
-SECRET_KEY=<django-secret-key>
-DEBUG=True
-ALLOWED_HOSTS=localhost,127.0.0.1
-CORS_ALLOWED_ORIGINS=http://localhost:3000
-YOUTUBE_API_KEY=<your-youtube-data-api-v3-key>
-GEMINI_AI_API=<your-google-gemini-api-key>
-```
+- Core / AI: `SECRET_KEY`, `DEBUG`, `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS` (supports `3000` & `3001`), `FRONTEND_URL` (`http://localhost:3000` in dev), `YOUTUBE_API_KEY`, `GEMINI_AI_API`, `GOOGLE_OAUTH_CLIENT_ID`
+- Database: `DATABASE_URL=postgres://postgres:<password>@localhost:5432/Clipmide` (database name is case-sensitive: capital `C`; URL-encode special password characters, e.g. `@` -> `%40`). `Backend/.env` is git-ignored. Unset = SQLite fallback.
+- Billing & Geo Routing ([Backend/myproject/settings.py](Backend/myproject/settings.py)):
+  - `PAYSTACK_SECRET_KEY` (currently unset locally)
+  - `FLUTTERWAVE_SECRET_KEY`, `FLUTTERWAVE_WEBHOOK_HASH` (currently unset locally)
+  - `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` (currently unset locally)
+  - `BILLING_DEFAULT_COUNTRY` (default `US`)
+  - `BILLING_TRUST_CLOUDFLARE_HEADERS` (defaults to `not DEBUG`; trusts `HTTP_CF_IPCOUNTRY` & `HTTP_CF_CONNECTING_IP` in prod)
+  - `BILLING_ALLOW_SIMULATED_CHECKOUT` (defaults to `DEBUG`; active locally when gateway keys are unset)
 
-### Frontend — create `Frontend/youtube/.env.local` (does not exist yet)
+### Frontend — `Frontend/youtube/.env.local`
+Already exists locally with:
 ```env
 NEXT_PUBLIC_API_URL=http://localhost:8000
+NEXT_PUBLIC_GOOGLE_CLIENT_ID=<google-oauth-client-id>
 ```
-Without this file, `apiClient.ts` defaults to `http://localhost:8000` (works in dev but should be explicit).
 
 ---
 
-## 6. Key Backend API Endpoints
+## 4. Current Git State & What Was Built
 
-| Method | URL | Description |
-|--------|-----|-------------|
-| POST | `/api/auth/login/` | Login; returns `access` + `refresh` tokens |
-| POST | `/api/auth/register/` | Register new user |
+### On `main` (pushed to `origin/main` through `fd74824`)
+1. **Geo-Routed Billing Checkout & Credits (`7b5c52f`):**
+   - Server resolves visitor country (`Backend/billing/geo.py`) and enforces regional providers (`NG` → `Paystack` `NGN` `₦12,000/mo` / `₦96,000/yr`; other Africa → `Flutterwave` `USD` `$12/mo` / `$96/yr`; global → `Stripe` `USD` `$12/mo` / `$96/yr`).
+   - Hybrid billing model: Stripe creates recurring subscriptions (`mode='subscription'`, 1-click cancel at period end); Paystack & Flutterwave create fixed 30d/365d passes with manual `Renew / Extend pass` UI and cross-provider switching notice.
+   - Lazy `100` monthly AI credit replenishment (`UsageService.ensure_monthly_credits`), HMAC-signed `TimestampSigner` dev checkout simulator, idempotent verification/webhook handlers, guest-accessible `/pricing` (`proxy.ts`), and `?next=` login redirect preservation (`utils/redirect.ts`).
+2. **Registration & Auth Error Fixes (`351c6ac`):**
+   - Added `authentication_classes = ()` to `RegisterView`, `VerifyEmailView`, and `GoogleSocialAuthView` so stale browser `Bearer` tokens don't cause `401 Unauthorized` on public auth endpoints.
+   - Excluded public credential-less `/auth/` routes from attaching `Authorization` headers (`utils/authErrors.ts` `isPublicAuthRequest` + `apiClient.ts`), fixed `getApiErrorMessage` string vs object `error` handling, mapped DRF `custom_exception_handler` `details` in `pages/auth/login.tsx`, synced `mode=register` toggle after Next hydration, and fixed `useGoogleAuth.ts`, `verify-email`, and `verify-email-pending` error display.
+3. **Permanent Delete Account (`e7f0c61..79ca1cb`):**
+   - Exposed `has_password` (`user_has_password()` checks `bool(user.password) and user.has_usable_password()` so both `set_unusable_password()` and legacy `password == ""` Google accounts report `False`) on `/api/auth/me/`, and updated `GoogleSocialAuthView` to call `set_unusable_password()` for newly created Google users.
+   - Added `POST /api/auth/delete-account/` (`Backend/Users/views.py`) using `transaction.atomic()` + `select_for_update()`: blocks unexpired non-free `ACTIVE`/`TRIALING` subscriptions with `409 Conflict` (`active_subscription`), validates `"DELETE"` + conditional `current_password`, deletes SimpleJWT `OutstandingToken` rows, deletes `User`, and removes verified `CUTS_DIR` files + invalidates premium cache on `transaction.on_commit`.
+   - Wired `DangerZoneSection` in `Frontend/youtube/pages/settings/index.tsx` with live `/billing/subscription/` + `/auth/me/` loading, active-subscription block notice + `/pricing` link, and confirmation modal.
+4. **Sidebar Profile & Unified Logout (`220a2d7`):**
+   - Added unified `performLogout` + `getSidebarProfileDisplay` (`Frontend/youtube/utils/logout.ts`) shared by `Sidebar` and `Topbar` via `AppShell.tsx`: best-effort `POST /api/auth/logout/` refresh-token revocation, `queryClient.clear()`, `clearAuth()`, and `clientReplace('/auth/login')`.
+   - Removed `'Alex Rivers'` and `'https://i.pravatar.cc/150?u=alex'` fallbacks in `Sidebar.tsx`, and linked the expanded Sidebar user card to `/settings` separately from the Sign-out button.
+
+### Simulated Checkout (`433deaf..fd74824`, merged into `main` and pushed)
+5. **Checkout Copy Clarity & Dev Simulation Payment Modal (`5c132e3`, `fd74824`):**
+   - `POST /api/billing/checkout/` (`CheckoutView`) now returns `'simulated': bool(checkout.get('simulated'))`.
+   - Updated `/pricing` checkout summary and renewal captions to clarify where card/payment entry happens.
+   - Added `Frontend/youtube/utils/simulatedCheckout.ts` (+ unit tests) and `<SimulatedCheckoutModal>` in `Frontend/youtube/pages/pricing/index.tsx` (rendered for both guest/free upgrades and `isPremium` fixed-term pass renewals): when `simulated === true`, opens a browser-only test payment modal (`Card`, `Bank Transfer` for Paystack, `Mobile Money` for Flutterwave, `"Fill test details"`, `"Simulate decline"`, `"Cancel"`, and `"Pay ..."` redirecting to the signed server `checkout_url`). Live gateway keys (`simulated === false`) continue redirecting directly to Stripe/Paystack/Flutterwave hosted checkout pages.
+6. **PostgreSQL Migration (`1019d1c`, local commit, NOT YET PUSHED):**
+   - `Backend/myproject/settings.py` builds `DATABASES` with `dj_database_url.parse(config('DATABASE_URL', default=<sqlite url>), conn_max_age=600)`. Note: `dj_database_url.config()` only reads real OS env vars, not `.env`, so it must go through `decouple`. SQLite fallback keeps the 30s busy timeout.
+   - Added deps `psycopg[binary]` and `dj-database-url` (`pyproject.toml`, `uv.lock`); works on Python 3.14.
+   - Local SQLite data was moved into Postgres `Clipmide` via `dumpdata` / `loaddata` (176,021 objects; per-model row counts matched). Browser sessions were intentionally excluded (log in again). Seeded `SubscriptionPlan` rows from migration `0004` were deleted in Postgres first because they clashed on the unique `(name, billing_cycle)` constraint with the SQLite plan IDs. Serial sequences were reset with `sqlsequencereset`.
+   - Gotcha: `loaddata` of ~173k transcript segments took ~2 hours on this machine. Stop any running backend before loading data, otherwise it writes to the same DB.
+   - Untracked safety copy `Backend/db.sqlite3.bak-20261210` exists (do NOT commit; delete once Postgres is trusted).
+
+---
+
+## 5. Key API Endpoints
+
+| Method | Endpoint | Notes |
+|--------|----------|-------|
+| POST | `/api/auth/register/` | Create account, dispatches verification email |
+| POST | `/api/auth/login/` | Email/password login → JWT pair + user |
 | POST | `/api/auth/refresh/` | Refresh access token |
-| GET/POST | `/api/videos/` | List user videos / save new video by `youtube_id` |
-| GET | `/api/videos/<id>/` | Video detail with nested cuts + transcription |
-| GET/POST | `/api/videos/<id>/cuts/` | List or create cuts |
-| PATCH/DELETE | `/api/videos/<id>/cuts/<cut_id>/` | Edit or delete a cut |
-| GET | `/api/videos/<id>/transcription/` | Get transcription with segments |
-| GET | `/api/videos/search/?q=<query>` | Search YouTube |
-| GET/POST | `/api/chat/sessions/` | List or create chat sessions |
-| GET | `/api/chat/sessions/<id>/` | Session detail with messages + videos |
-| POST | `/api/chat/sessions/<id>/messages/` | Send message; triggers Gemini reply |
-| POST | `/api/chat/sessions/<id>/videos/` | Attach a video to a session |
-| DELETE | `/api/chat/sessions/<id>/videos/<uv_id>/` | Detach a video |
-| GET/POST | `/api/research/` | List or create research sessions |
-| GET | `/api/research/<id>/` | Get research report + sources |
-| GET | `/api/billing/usage/` | Get today's usage stats |
+| POST | `/api/auth/logout/` | Blacklists submitted `refresh` token |
+| GET/PATCH | `/api/auth/me/` | Profile (includes `has_password`, `subscription_tier`, triggers lazy credits) |
+| POST | `/api/auth/delete-account/` | Permanent deletion (`409` if unexpired paid sub active) |
+| POST | `/api/auth/verify-email/` | Email token verification |
+| POST | `/api/auth/social/google/` | Google OAuth access token login/signup |
+| GET | `/api/billing/plans/` | Public plan catalog (`0004` seeded plans) |
+| GET | `/api/billing/context/` | Geo-routed provider, currency, `simulated_mode`, plans (`?country=XX` in `DEBUG`) |
+| POST | `/api/billing/checkout/` | Creates checkout URL + `simulated` flag (verified user required) |
+| POST | `/api/billing/verify/` | Verifies gateway / signed `sim_token` callback |
+| POST | `/api/billing/cancel/` | Cancels Stripe auto-renewal at period end |
+| GET | `/api/billing/subscription/` | Active unexpired subscription or `{ subscription: null, plan: 'free' }` |
+| GET | `/api/billing/credits/` | Current AI credits balance + monthly allowance |
+| POST | `/api/billing/webhooks/<provider>/` | `paystack`, `flutterwave`, `stripe` verified webhook handler |
 
 ---
 
-## 7. Completed Work
-
-### Phase 1 — Frontend-Backend Integration (All Complete)
-
-- Auth client (`apiClient.ts`) with automatic JWT token refresh on 401
-- Auth pages (`/login`, `/register`) connected to real DRF endpoints
-- Search page calls `/api/videos/search/`
-- Dashboard page loads real videos, usage stats, chats, and research
-- Library page shows saved videos from backend
-- Workspace new page (`/workspace/new`) POSTs to `/api/videos/`, polls `processing_status`, then redirects
-- Workspace detail page fetches video, cuts, transcript; live cut CRUD; chat and research tabs wired up
-- Dedicated chat page — live sessions, messages, add/remove attached videos
-- Dedicated research page — displays completed report and sources
-
-### Bug Fixes Applied
-
-- **404 on workspace redirect** — fixed by moving a misplaced `import` statement (was at line 1101, inside the file body) to the top with other imports. Also removed the invalid `'use client'` directive (App Router only; this is a Pages Router file).
-- **YouTube player crash (partial fix)** — added `isReadyRef` guard to `VideoPlayer.tsx`. See Section 8 for why it may still appear.
+## 6. Verification Baseline (Observed on `main` `1019d1c`, PostgreSQL)
+- **Backend:** `uv run python manage.py check` (`0` issues) & `uv run python manage.py test` -> `79` tests passing (`OK`) against Postgres.
+- **Frontend:** `npx tsc --noEmit` (exit `0`) & Node unit tests (`simulatedCheckout`, `logout`, `accountDeletion`, `authErrors`, `redirect`, `videoType`, `researchExport`) → `24/24` passing.
+- **Geo routing (API-level, dev):** `/api/billing/context/?country=NG` -> `paystack`/`NGN`, `KE` -> `flutterwave`/`USD`, `US` -> `stripe`/`USD`, all with `simulated_mode: true`; `/pricing` returns `200`.
+- **Not yet done (simulated-checkout work):**
+  - Independent whole-branch final code review (`Whole-Branch Final Reviewer` hit `429 RESOURCE_EXHAUSTED` quota limit before running).
+  - Live Chrome browser walkthrough (`chrome_devtools` MCP was not connected).
 
 ---
 
-## 8. Known Bugs & Outstanding Issues
+## 7. Outstanding Work & Next Steps
 
-### HIGH — YouTube Player: "playVideo is not a function"
-
-**File:** `Frontend/youtube/components/video/VideoPlayer.tsx`
-
-**Error:** `playerRef.current?.playVideo is not a function` when clicking the play button in the workspace editor.
-
-**Root cause:** The YouTube IFrame API's `new window.YT.Player()` returns an object immediately, but `playVideo()`, `pauseVideo()`, `seekTo()` etc. are not populated until the `onReady` callback fires. Clicking play before `onReady` crashes.
-
-**Fix already in source:** `isReadyRef = useRef(false)` is set to `true` inside `onReady`. All player calls now check `isReadyRef.current` first.
-
-**Why it still crashes:** Turbopack caches compiled bundle chunks. After the source fix, the running dev server (was running for 19+ hours) served a stale bundle. **Solution: restart the Next.js dev server** to force a fresh compile:
-```powershell
-# Kill the npm run dev process, then restart it
-npm run dev
-```
-
----
-
-### MEDIUM — Research session not auto-loading
-
-**File:** `Frontend/youtube/pages/workspace/[uservideoId]/index.tsx` ~line 1220
-
-```ts
-// Current (broken):
-const existingResearch = researchList.find((r: any) => r.user_video === userVideoId)
-```
-
-The backend returns `user_video` as a nested object, not a bare ID string. Fix:
-```ts
-const existingResearch = researchList.find((r: any) =>
-  (r.user_video?.id ?? r.user_video) === userVideoId
-)
-```
-
----
-
-### MEDIUM — CORS error when frontend runs on port 3001
-
-If port 3000 is occupied, Next.js tries port 3001. The backend `.env` only allows port 3000. Add to `.env`:
-```env
-CORS_ALLOWED_ORIGINS=http://localhost:3000,http://localhost:3001
-```
-
----
-
-### MEDIUM — `video_ids` field on ChatSession serializer
-
-The workspace code filters chat sessions by video IDs:
-```ts
-const existingChat = chatsList.find((s: any) => s.video_ids?.includes(userVideoId))
-```
-Verify `Backend/chat/serializers.py` `ChatSessionSerializer` returns a `video_ids` field (a flat list of UserVideo ID strings). If not, this will always be `undefined` and the workspace will create duplicate chat sessions every time.
-
----
-
-### LOW — Dead code in workspace page
-
-`Frontend/youtube/pages/workspace/[uservideoId]/index.tsx` lines ~99–643 contain mock data objects (`MOCK_USER_VIDEO`, `MOCK_CUTS`, `MOCK_TRANSCRIPT`, `MOCK_CHAT_SESSION`, `MOCK_RESEARCH_SESSION`) and a `loadYTApi`/`ytApiLoaded` YouTube loader (lines ~147–165) that is defined but never called. These are safe to delete.
-
----
-
-### LOW — Missing `.env.local` in frontend
-
-`NEXT_PUBLIC_API_URL` is not in a `.env.local` file. Create it:
-```
-Frontend/youtube/.env.local
-NEXT_PUBLIC_API_URL=http://localhost:8000
-```
-
----
-
-## 9. Next Development Priorities
-
-1. **Restart the Next.js dev server** to fix the stale YouTube player bundle
-2. **Fix research session matching** (`r.user_video?.id === userVideoId`)
-3. **Verify `video_ids` in ChatSessionSerializer** returns flat ID list
-4. **Clean up dead code** in workspace index.tsx (~100 lines of mocks + unused loadYTApi)
-5. **Create `Frontend/youtube/.env.local`** with `NEXT_PUBLIC_API_URL`
-6. **End-to-end smoke test** the full user flow:
-   - Register → Login → Search video → Save → Watch processing → Open workspace → Chat → Research
-7. **Migrate database to PostgreSQL** before any production deployment
-8. **Consider splitting `research` out** of the `chat` Django app into its own `research/` app
-
----
-
-## 10. Architecture Notes
-
-### How Video Processing Works (on video save)
-When a user saves a YouTube video (`POST /api/videos/`), `UserVideoSerializer.create()` in `Backend/videos/serializers.py` automatically:
-1. Fetches or creates a `Video` object using the YouTube ID
-2. Creates a `UserVideo` linking the user to the video
-3. Creates a placeholder `Transcription` with 5 mock segments
-4. Creates 4 AI-suggested `VideoCut` objects
-
-This is seeding — real AI transcription and cut detection is future work. The backend sets `processing_status = 'completed'` immediately, so the frontend polling loop completes quickly.
-
-### How Chat + Gemini Works
-`POST /api/chat/sessions/<id>/messages/` with `{ "content": "..." }`:
-1. Saves the user message to DB
-2. Calls `gemini_service.py` → `generate_chat_response()`
-3. Builds a prompt from all previous messages + attached video titles
-4. Calls Google Gemini API synchronously
-5. Saves the assistant reply to DB and returns the updated session
-
-### How Research Works
-`POST /api/research/` with `{ "user_video_id": "..." }`:
-1. Creates a `ResearchSession` linked to the user video
-2. Calls `gemini_service.py` → `generate_research_report()` synchronously (blocking)
-3. Returns the session with `report_content` and `sources` already populated
-4. Frontend renders the markdown with `<ResearchReport />` component
-
----
-
-## 11. Key Files Quick Reference
-
-| File | Purpose |
-|------|---------|
-| `Backend/videos/serializers.py` | Video save + auto-seeding of cuts/transcription |
-| `Backend/chat/gemini_service.py` | All Gemini AI calls (chat + research) |
-| `Backend/chat/views.py` | Chat + research DRF views |
-| `Backend/myproject/settings.py` | Django settings, CORS, JWT config |
-| `Frontend/youtube/components/utils/apiClient.ts` | Axios + JWT auto-refresh |
-| `Frontend/youtube/store/auth.store.ts` | Zustand auth state |
-| `Frontend/youtube/pages/workspace/[uservideoId]/index.tsx` | Main workspace (1664 lines) |
-| `Frontend/youtube/components/video/VideoPlayer.tsx` | YouTube IFrame player |
-| `Frontend/youtube/types/index.ts` | All shared TypeScript interfaces |
-
----
-
-*Good luck! The project is in a solid state — the main blocker is the stale Turbopack bundle for the player. A server restart should unblock the workspace editor immediately.*
+1. **Push `1019d1c` (Postgres) to `origin/main`**, and optionally walk through the simulated checkout modal in a real browser on `http://localhost:3000/pricing?country=NG`, `?country=KE`, `?country=US` (only API-level routing has been verified so far).
+2. **Gateway Registration & Production Deploy:**
+   - Register merchant accounts on **Stripe**, **Paystack**, and **Flutterwave**, populate `Backend/.env` (or prod env vars), and configure webhook URLs (`/api/billing/webhooks/paystack/`, `/api/billing/webhooks/flutterwave/`, `/api/billing/webhooks/stripe/`).
+   - Production DB: provision managed PostgreSQL, set `DATABASE_URL` in prod env, run `python manage.py migrate` (local dev already runs on Postgres).
+3. **Pre-existing UI TODOs / Polish (deferred, out of prior scope):**
+   - `Frontend/youtube/pages/settings/index.tsx`: `ProfileSection`, `SecuritySection`, and `SubscriptionSection` still use local `TODO` stubs (only `DangerZoneSection` is wired to live APIs).
+   - Deferred minors from delete-account review: close/reset Settings delete modal before `clearAuth()` on `200`, and wrap `SubscriptionView.get_object()` consistently with `TRIALING` / `free` exclusions if those subscription types are added later.
+   - Older workspace items if still present: check `VideoPlayer.tsx` / `workspace/[uservideoId]/index.tsx` research matching & mock cleanup, and reconnect Chrome remote debugging (`chrome://inspect/#remote-debugging`) if using the browser automation agent.
+   - Delete `Backend/db.sqlite3.bak-20261210` once Postgres is trusted.
