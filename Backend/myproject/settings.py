@@ -5,6 +5,7 @@ Django settings for YouTube Cutter backend.
 from pathlib import Path
 from datetime import timedelta
 from decouple import config, Csv
+import dj_database_url
 from django.core.exceptions import ImproperlyConfigured
 
 # ── Paths ──────────────────────────────────────────────────
@@ -81,15 +82,18 @@ TEMPLATES = [
 WSGI_APPLICATION = 'myproject.wsgi.application'
 
 # ── Database ───────────────────────────────────────────────
+# Set DATABASE_URL (e.g. postgres://user:pass@localhost:5432/dbname) to use PostgreSQL;
+# when unset, falls back to the local SQLite file.
 DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
-        'OPTIONS': {
-            'timeout': 30,  # 30-second busy timeout to prevent "database is locked"
-        },
-    }
+    'default': dj_database_url.parse(
+        config('DATABASE_URL', default=f'sqlite:///{BASE_DIR / "db.sqlite3"}'),
+        conn_max_age=600,
+    )
 }
+if DATABASES['default']['ENGINE'] == 'django.db.backends.sqlite3':
+    DATABASES['default']['OPTIONS'] = {
+        'timeout': 30,  # 30-second busy timeout to prevent "database is locked"
+    }
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
